@@ -1,0 +1,22 @@
+#!/bin/zsh
+# EdgeTint launcher:  edgetint [run|adjust|stop]
+#   run     menu bar icon + correction (default)
+#   adjust  same, with the slider panel open
+#   stop    quit it
+DIR=${0:A:h}
+JS="$DIR/edgetint.js"
+AGENT="gui/$(id -u)/local.edgetint"
+MODE=${1:-run}
+case "$MODE" in
+  stop) pkill -f "$JS" && echo "EdgeTint stopped." || echo "EdgeTint was not running." ;;
+  run|adjust|calibrate)
+    pkill -f "$JS" 2>/dev/null
+    if [[ $MODE == run ]] && launchctl print "$AGENT" >/dev/null 2>&1; then
+      launchctl kickstart -k "$AGENT" && echo "EdgeTint started (login item)."
+    else
+      [[ $MODE == adjust ]] && MODE=calibrate
+      nohup /usr/bin/osascript -l JavaScript "$JS" "$MODE" >/dev/null 2>&1 &!
+      echo "EdgeTint started ($MODE)."
+    fi ;;
+  *) echo "usage: edgetint [run|adjust|stop]"; exit 1 ;;
+esac

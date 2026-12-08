@@ -1,0 +1,68 @@
+EdgeTint
+========
+
+Fixes the pink / magenta tint along the edges of iMac 5K displays (the 2015–2017
+27" panels are known for it) by gently pulling red and blue down in a soft band
+around the screen edges, so the edges match the center again. The middle of the
+screen is never touched.
+
+It is a software counter-tint, not a repair: it can't fix ghosting / image
+retention, and it only helps if the tint stays in the same place.
+
+
+INSTALL
+1. Drag EdgeTint.app onto the Applications folder.
+2. Open it. Because the app isn't notarized by Apple, macOS will refuse the first
+   time:
+     - macOS 13 Ventura and earlier: right-click EdgeTint.app > Open > Open.
+     - macOS 14+: try to open it once, then go to System Settings > Privacy &
+       Security, scroll down and click "Open Anyway".
+3. EdgeTint starts in the menu bar with correction off. Click the menu bar icon
+   to turn it on or open "Adjust Edge Color…".
+
+
+CALIBRATE
+- Look at the screen edges and drag the sliders until the edges match the center.
+  Pink = too much red + blue, so start with "Red cut" and "Blue cut".
+- "Overall strength" scales the entire effect; "Max opacity" caps how opaque the
+  translucent edge tint can get (default 6%).
+- "Width" = how far in the tint reaches, "Falloff" + "Falloff shape" = how it fades.
+- "Method" switches between Tint, Balanced, Dim, and Dark UI.
+- Use the per-edge sliders if one side is worse than the others.
+- Tick "Exaggerate ×4" for a moment to see exactly where the band is.
+- Switch "Test background" between White / Light / Mid / Desktop to check it on
+  real content, and use "Correction on" to compare before/after.
+- Close the panel when done. Settings save automatically.
+
+
+MENU BAR ICON (the small rectangle at the top right)
+- Correction On ................ turn the fix on/off
+- Adjust Edge Color… ........... reopen the sliders
+- Compare: Correct Left/Right Half Only ... corrects just one half of the screen,
+                                 split in the middle, for a side-by-side check
+- Start at Login ............... launch automatically when you log in
+- Quit EdgeTint
+
+
+CONTROL IT FROM ANOTHER MAC
+When the iMac is only the display of another Mac, its own menu bar is out of
+reach. Install EdgeTint on that other Mac too and add this to its settings file,
+~/Library/Application Support/EdgeTint/config.json:
+
+  "remote": { "ssh": ["you@your-imac.local"], "screen": "name of that display" }
+
+That copy then corrects nothing itself: its menu bar icon and its sliders set
+the iMac's EdgeTint, live. It needs Remote Login turned on at the iMac, an SSH
+key that logs in without a password, and EdgeTint 1.2 or later on both Macs.
+"screen" is the display the test backgrounds go on (the one the iMac shows).
+
+
+GOOD TO KNOW
+- All four methods (Tint, Balanced, Dim, Dark UI) use pure translucent layers
+  capped by Max opacity, so they stay compatible across macOS releases (macOS 11+).
+
+
+UNINSTALL
+1. Menu bar icon > untick "Start at Login", then Quit EdgeTint.
+2. Delete EdgeTint.app.
+3. Optional: delete ~/Library/Application Support/EdgeTint (your settings).
