@@ -32,7 +32,7 @@ ObjC.import('Cocoa');
 ObjC.import('QuartzCore');
 ObjC.import('CoreGraphics');
 
-var VERSION = '1.5';
+var VERSION = '1.6';
 var BUNDLE = $.NSBundle.mainBundle;
 var IS_APP = /\.app$/.test(ObjC.unwrap(BUNDLE.bundlePath)); // packaged applet vs. `osascript edgetint.js`
 var HOME = ObjC.unwrap($.NSHomeDirectory());
@@ -50,7 +50,26 @@ var AGENT_PATH = HOME + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist';
 // follow native full-screen Spaces. The calibration windows stay far below.
 var LEVEL_OVERLAY = 2147483647, LEVEL_PANEL = 1990, LEVEL_BG = 1980;
 var EDGE_NAMES = ['top', 'bottom', 'left', 'right'];
-var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI'];
+var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI', 'Auto'];
+var BROWSER_BUNDLES = {
+  'com.apple.Safari': 1, 'com.apple.SafariTechnologyPreview': 1,
+  'com.google.Chrome': 1, 'com.google.Chrome.canary': 1, 'com.google.Chrome.beta': 1,
+  'com.brave.Browser': 1, 'com.brave.Browser.beta': 1, 'com.brave.Browser.nightly': 1,
+  'company.thebrowser.Browser': 1, 'company.thebrowser.dia': 1,
+  'org.mozilla.firefox': 1, 'org.mozilla.firefoxdeveloperedition': 1, 'org.mozilla.nightly': 1,
+  'com.microsoft.edgemac': 1, 'com.kagi.kagimacOS': 1,
+  'com.operasoftware.Opera': 1, 'com.operasoftware.OperaGX': 1,
+  'com.vivaldi.Vivaldi': 1, 'app.zen-browser.zen': 1, 'org.chromium.Chromium': 1
+};
+var DARK_APP_BUNDLES = {
+  'com.spotify.client': 1, 'com.apple.Terminal': 1, 'com.googlecode.iterm2': 1,
+  'com.mitchellh.ghostty': 1, 'dev.warp.Warp-Stable': 1, 'org.alacritty': 1, 'net.kovidgoyal.kitty': 1,
+  'com.microsoft.VSCode': 1, 'com.microsoft.VSCodeInsiders': 1,
+  'com.todesktop.230313mzl4w4u92': 1, 'dev.zed.Zed': 1, 'com.apple.dt.Xcode': 1,
+  'com.hnc.Discord': 1, 'com.obsproject.obs-studio': 1, 'com.valvesoftware.steam': 1,
+  'com.blackmagic-design.DaVinciResolve': 1, 'com.apple.FinalCut': 1, 'com.apple.logic10': 1,
+  'org.blenderfoundation.blender': 1
+};
 var FALLOFFS = ['Smooth', 'Linear', 'Tight', 'Broad'];
 var PRESETS = [
   ['iMac Pink', { r: 0.10, g: 0.00, b: 0.06 }],
@@ -60,7 +79,7 @@ var PRESETS = [
 ];
 var BACKGROUNDS = [['White', 1.0], ['Light', 0.85], ['Mid', 0.6], ['Dark', 0.3], ['Black', 0.0], ['Desktop', -1]];
 var COMPARE_LABELS = ['Whole screen', 'Left half only', 'Right half only'];
-var MENU = { TOGGLE: 1, ADJUST: 2, CMP_LEFT: 3, CMP_RIGHT: 4, LOGIN: 5, QUIT: 6 };
+var MENU = { TOGGLE: 1, ADJUST: 2, CMP_LEFT: 3, CMP_RIGHT: 4, LOGIN: 5, QUIT: 6, APP_BRIGHT: 7, APP_DARK: 8 };
 
 var DEFAULTS = {
   cut: { r: 0.10, g: 0.0, b: 0.06 },    // how much of each channel to remove at the very edge
@@ -71,7 +90,7 @@ var DEFAULTS = {
   falloff: 0,                           // 0 Smooth, 1 Linear, 2 Tight, 3 Broad
   corner: 1.0,                          // corner strength multiplier (1.0 = seamless, zero doubling)
   edge: { top: 1, bottom: 1, left: 1, right: 1 },
-  method: 1,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI (all pure translucent layers)
+  method: 4,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI, 4 Auto (per-app + system appearance)
   enabled: true,
   backdropScale: 1.0
 };
@@ -108,6 +127,15 @@ function sanitize(raw) {
   c.corner = num(c.corner, 0.5, 1.5, DEFAULTS.corner);
   EDGE_NAMES.forEach(function (n) { c.edge[n] = num(c.edge[n], 0, 3, 1); });
   c.method = num(c.method, 0, METHODS.length - 1, DEFAULTS.method) | 0;
+  if (raw && raw.appMethods && typeof raw.appMethods === 'object') {
+    c.appMethods = {};
+    for (var bid in raw.appMethods) {
+      var mv = num(raw.appMethods[bid], 0, 3, -1) | 0;
+      if (mv >= 0) c.appMethods[bid] = mv;
+    }
+  } else {
+    delete c.appMethods;
+  }
   c.backdropScale = num(c.backdropScale, 0.05, 1, 1);
   c.enabled = c.enabled !== false;
   return c;
@@ -183,13 +211,75 @@ var bgWin = null, panel = null, ui = {};
 var calibrating = false;
 var handedOver = false, handoverWritten = 0; // the DualScreen viewer draws the correction (see header)
 var lastScreenKey = '';
+var lastFrontBundle = '', lastFrontName = '', lastAutoMethod = 1;
 var statusItem = null, menu = null, menuItems = {};
 var clicks = $.NSMutableArray.array;
 var timer = null;
 
 var screenGeom = { X: 0, Y: 0, W: 2560, H: 1440, w: 94, tx: 0, tw: 2560 };
 
-// ---------- edge windows ----------
+function isSystemDark() {
+  var style = $.NSUserDefaults.standardUserDefaults.stringForKey('AppleInterfaceStyle');
+  return !style.isNil() && ObjC.unwrap(style) === 'Dark';
+}
+function frontmostAppInfo() {
+  try {
+    var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front || front.isNil()) return null;
+    var bid = front.bundleIdentifier;
+    var nm = front.localizedName;
+    return {
+      bid: (!bid || bid.isNil()) ? '' : ObjC.unwrap(bid),
+      name: (!nm || nm.isNil()) ? '' : ObjC.unwrap(nm)
+    };
+  } catch (e) { return null; }
+}
+function detectAutoMethod() {
+  var info = frontmostAppInfo();
+  // Keep previous app when focusing EdgeTint's own Adjust panel
+  if (info && info.bid && info.bid !== 'app.edgetint.EdgeTint' && info.bid !== 'com.apple.ScriptEditor.id.EdgeTint') {
+    lastFrontBundle = info.bid;
+    lastFrontName = info.name || info.bid;
+  }
+  var cur = lastFrontBundle;
+  if (cfg.appMethods && cur && cfg.appMethods[cur] !== undefined) return cfg.appMethods[cur];
+  if (cur && BROWSER_BUNDLES[cur]) return 0;      // Browsers -> Smooth Tint (independent of system mode)
+  if (cur && DARK_APP_BUNDLES[cur]) return 3;     // Known dark-first apps -> Dark UI
+  return isSystemDark() ? 3 : 0;                  // Other apps -> Dark UI in Dark Mode, Smooth Tint in Light Mode
+}
+function effectiveMethod() {
+  if (cfg.method !== 4) return cfg.method;
+  lastAutoMethod = detectAutoMethod();
+  return lastAutoMethod;
+}
+function effectiveFalloff() {
+  // In Auto mode, bright apps (Tint) always use Smooth falloff
+  if (cfg.method === 4 && effectiveMethod() === 0) return 0;
+  return cfg.falloff;
+}
+function crossfadeEdges() {
+  $.CATransaction.begin;
+  $.CATransaction.setAnimationDuration(0.25);
+  try {
+    EDGE_NAMES.forEach(function (n) {
+      var e = edges[n];
+      if (edgeActive(n) && e.win.isVisible) configureEdge(e);
+    });
+  } finally { $.CATransaction.commit; }
+}
+function autoMethodTick() {
+  if (cfg.method !== 4 || remote) return;
+  var prevBid = lastFrontBundle;
+  var next = detectAutoMethod();
+  var appChanged = lastFrontBundle !== prevBid;
+  if (next !== lastAutoMethod) {
+    lastAutoMethod = next;
+    if (cfg.enabled && !handedOver) crossfadeEdges();
+    updateMenuState();
+  } else if (appChanged) {
+    updateMenuState();
+  }
+}
 function makeEdge(name) {
   var win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 10, 10), 0, 2, false);
   win.setOpaque(false); win.setHasShadow(false); win.setIgnoresMouseEvents(true);
@@ -271,12 +361,12 @@ function needsRepair(e) {
   return false;
 }
 
-function falloffValue(t, expEnd) {
+function falloffValue(t, expEnd, fo) {
   if (t <= 0) return 1;
   if (t >= 1) return 0;
-  if (cfg.falloff === 1) return Math.pow(1 - t, cfg.curve);
-  if (cfg.falloff === 2) return (Math.exp(-4 * cfg.curve * t) - expEnd) / (1 - expEnd);
-  if (cfg.falloff === 3) return Math.pow(1 - t * t, cfg.curve);
+  if (fo === 1) return Math.pow(1 - t, cfg.curve);
+  if (fo === 2) return (Math.exp(-4 * cfg.curve * t) - expEnd) / (1 - expEnd);
+  if (fo === 3) return Math.pow(1 - t * t, cfg.curve);
   return Math.pow(0.5 + 0.5 * Math.cos(Math.PI * t), cfg.curve); // 1 at edge -> 0 inside, smooth both ends
 }
 
@@ -293,9 +383,10 @@ function profile(edgeStrength) {
   var N = 16, out = [];
   var st = alphaCapScale();
   var expEnd = Math.exp(-4 * cfg.curve);
+  var fo = effectiveFalloff();
   for (var i = 0; i < N; i++) {
     var t = i / (N - 1);
-    var s = edgeStrength * falloffValue(t, expEnd) * st.k * st.scale;
+    var s = edgeStrength * falloffValue(t, expEnd, fo) * st.k * st.scale;
     out.push({ t: t, s: s, r: clamp01(1 - s * cfg.cut.r), g: clamp01(1 - s * cfg.cut.g), b: clamp01(1 - s * cfg.cut.b) });
   }
   return out;
@@ -326,12 +417,14 @@ function renderEdgeImage(name) {
 
   var st = alphaCapScale();
   var expEnd = Math.exp(-4 * cfg.curve);
+  var fo = effectiveFalloff();
   // Tone controls how bright vs. dark the tint color is:
   //   0 Tint (1.0): pure counter-color, exact on white
   //   1 Balanced (0.60): softer counter-color for mixed light/dark UI
   //   2 Dim (0.30): darkens edge brightness while countering pink
   //   3 Dark UI (0.12): subtle shadow tint that barely lifts dark backgrounds
-  var tone = cfg.method === 1 ? 0.60 : cfg.method === 2 ? 0.30 : cfg.method === 3 ? 0.12 : 1.0;
+  var em = effectiveMethod();
+  var tone = em === 1 ? 0.60 : em === 2 ? 0.30 : em === 3 ? 0.12 : 1.0;
   var crCut = cfg.cut.r, cgCut = cfg.cut.g, cbCut = cfg.cut.b;
   var eTop = cfg.edge.top, eBot = cfg.edge.bottom, eLeft = cfg.edge.left, eRight = cfg.edge.right;
   var corner = cfg.corner;
@@ -356,7 +449,7 @@ function renderEdgeImage(name) {
     for (var col = 0; col < bw; col++) {
       var t = bw > 1 ? col / (bw - 1) : 0;
       var d = name === 'left' ? t : (1 - t);
-      writePixel(col * 4, edgeS * falloffValue(d, expEnd) * st.k);
+      writePixel(col * 4, edgeS * falloffValue(d, expEnd, fo) * st.k);
     }
   } else {
     var edgeV = name === 'top' ? eTop : eBot;
@@ -374,13 +467,13 @@ function renderEdgeImage(name) {
         else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; }
         var s;
         if (uH <= 0) {
-          s = edgeV * falloffValue(dV, expEnd) * st.k;
+          s = edgeV * falloffValue(dV, expEnd, fo) * st.k;
         } else {
           // Seamless quarter-circle corner blend: matches straight edges identically at seams, zero doubling at corner=1.
           var r = Math.min(1, Math.sqrt(uV * uV + uH * uH));
           var wEdge = (uV * edgeV + uH * edgeH) / (uV + uH);
           var cFactor = 1 + (corner - 1) * (uV * uH);
-          s = wEdge * falloffValue(1 - r, expEnd) * cFactor * st.k;
+          s = wEdge * falloffValue(1 - r, expEnd, fo) * cFactor * st.k;
         }
         writePixel(rowOff + col * 4, s);
       }
@@ -598,7 +691,10 @@ function addMenuItem(title, tag) {
   return it;
 }
 function titleText() {
-  if (!remote) return 'EdgeTint ' + VERSION + ' (' + METHODS[cfg.method] + ', ' + Math.round(cfg.strength * 100) + '%)';
+  if (!remote) {
+    var mLabel = cfg.method === 4 ? ('Auto → ' + METHODS[effectiveMethod()]) : METHODS[cfg.method];
+    return 'EdgeTint ' + VERSION + ' (' + mLabel + ', ' + Math.round(cfg.strength * 100) + '%)';
+  }
   return 'EdgeTint ' + VERSION + ': controlling ' + remoteName() + (remoteOK ? '' : ' (not reachable)');
 }
 function buildStatusItem() {
@@ -609,6 +705,9 @@ function buildStatusItem() {
   menu.addItem($.NSMenuItem.separatorItem);
   menuItems.toggle = addMenuItem('Correction On', MENU.TOGGLE);
   menuItems.adjust = addMenuItem('Adjust Edge Color…', MENU.ADJUST);
+  menuItems.appSep = $.NSMenuItem.separatorItem; menu.addItem(menuItems.appSep);
+  menuItems.appBright = addMenuItem('Use Bright (Tint) for this app', MENU.APP_BRIGHT);
+  menuItems.appDark = addMenuItem('Use Dark (Dark UI) for this app', MENU.APP_DARK);
   menu.addItem($.NSMenuItem.separatorItem);
   menuItems.cmpLeft = addMenuItem('Compare: Correct Left Half Only', MENU.CMP_LEFT);
   menuItems.cmpRight = addMenuItem('Compare: Correct Right Half Only', MENU.CMP_RIGHT);
@@ -622,6 +721,18 @@ function updateMenuState() {
   if (!statusItem) return;
   menuItems.title.setTitle(titleText());
   menuItems.toggle.setState(cfg.enabled ? 1 : 0);
+  var showAppPin = !remote && cfg.method === 4 && !!lastFrontBundle;
+  menuItems.appSep.setHidden(!showAppPin);
+  menuItems.appBright.setHidden(!showAppPin);
+  menuItems.appDark.setHidden(!showAppPin);
+  if (showAppPin) {
+    var em = effectiveMethod();
+    var appLabel = lastFrontName || lastFrontBundle;
+    menuItems.appBright.setTitle('Bright (Smooth Tint) for ' + appLabel);
+    menuItems.appDark.setTitle('Dark (Dark UI) for ' + appLabel);
+    menuItems.appBright.setState(em === 0 ? 1 : 0);
+    menuItems.appDark.setState(em === 3 ? 1 : 0);
+  }
   menuItems.cmpLeft.setState(compare === 1 ? 1 : 0);
   menuItems.cmpRight.setState(compare === 2 ? 1 : 0);
   menuItems.login.setState(loginEnabled() ? 1 : 0);
@@ -649,6 +760,16 @@ function handleMenu(tag) {
   }
   if (tag === MENU.TOGGLE) setEnabled(!cfg.enabled);
   else if (tag === MENU.ADJUST) openPanel();
+  else if (tag === MENU.APP_BRIGHT || tag === MENU.APP_DARK) {
+    if (lastFrontBundle) {
+      if (!cfg.appMethods) cfg.appMethods = {};
+      cfg.appMethods[lastFrontBundle] = tag === MENU.APP_BRIGHT ? 0 : 3;
+      lastAutoMethod = cfg.appMethods[lastFrontBundle];
+      if (cfg.enabled && !handedOver) crossfadeEdges();
+      updateMenuState();
+      saveCfg(cfg);
+    }
+  }
   else if (tag === MENU.CMP_LEFT) setCompare(compare === 1 ? 0 : 1);
   else if (tag === MENU.CMP_RIGHT) setCompare(compare === 2 ? 0 : 2);
   else if (tag === MENU.LOGIN) { setLoginEnabled(!loginEnabled()); updateMenuState(); }
@@ -765,7 +886,7 @@ function buildPanel() {
   checkbox('exag', 'Exaggerate ×4 (sanity check)', 270, y);
 
   y -= 44;
-  addLabel('Tint is best on white/light UI; Balanced fits mixed UI; Dim softens bright pink edges; Dark UI avoids lifting dark backgrounds. Max opacity caps transparency for all methods.', 20, y, PW - 40, 42, { wrap: true, small: true });
+  addLabel('Auto uses Smooth Tint for browsers & Light Mode apps, and Dark UI for dark-mode/dark apps (with a smooth cross-fade). Max opacity caps transparency for all methods.', 20, y, PW - 40, 42, { wrap: true, small: true });
 
   if (remote) {
     var vf = scr.visibleFrame;
@@ -890,7 +1011,7 @@ function writeHandover() {
   var scr = primaryScreen(), f = scr.frame;
   var o = { screen: [Number(f.size.width), Number(f.size.height)],
             widthPt: Math.max(2, Math.round(cfg.widthCm * ptPerCm(scr))),
-            corner: cfg.corner, method: cfg.method, maxAlpha: cfg.maxAlpha, edges: {} };
+            corner: cfg.corner, method: effectiveMethod(), maxAlpha: cfg.maxAlpha, edges: {} };
   EDGE_NAMES.forEach(function (n) { o.edges[n] = profile(cfg.edge[n]).map(function (p) { return [p.r, p.g, p.b]; }); });
   try { ensureDir(); $(JSON.stringify(o)).writeToFileAtomicallyEncodingError(HANDOVER_PATH, true, 4, null); }
   catch (e) { log('handover: ' + e); }
@@ -919,6 +1040,7 @@ function tick() {
   try {
     processClicks();
     if (calibrating) pollPanel();
+    autoMethodTick();
     if (remote) remoteTick(); else { pollControl(); handoverTick(); }
     var now = Date.now();
     if (now - lastHousekeeping > 1000) { lastHousekeeping = now; housekeeping(); }

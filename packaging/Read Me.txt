@@ -30,7 +30,8 @@ CALIBRATE
   peak transparency (default 8%) without flattening the fade.
 - "Width" = how far in the tint reaches, "Falloff" + "Falloff shape" = how it fades,
   and "Corner balance" adjusts the seamless, non-overlapping corners.
-- "Method" switches between Tint, Balanced, Dim, and Dark UI.
+- "Method" switches between Tint, Balanced, Dim, Dark UI, and Auto (Smooth Tint for
+  browsers & Light Mode apps, Dark UI for dark-first & Dark Mode apps).
 - Use the per-edge sliders if one side is worse than the others.
 - Tick "Exaggerate ×4" for a moment to see exactly where the band is.
 - Switch "Test background" between White / Light / Mid / Desktop to check it on

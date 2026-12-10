@@ -16,6 +16,7 @@ Built with JavaScript for Automation (JXA) + AppKit/CoreAnimation — **no Xcode
   - Left and right strips sit strictly between top and bottom (zero overlapping windows), while top and bottom render Display P3 2D textures with radial quarter-circle corner blending (zero corner doubling).
   - **Corner balance** (`50%`–`150%`, default `100%`) to match or fine-tune corner strength relative to straight edges.
 - **Application methods** (all pure translucent Display P3 layers — no `CABackdropLayer` or blend-mode fallbacks):
+  - **Auto** (default): switches automatically per frontmost app with zero permissions and a smooth cross-fade — uses **Smooth Tint** for browsers (Chrome, Safari, Brave, Arc, Firefox, Edge, Dia, Orion, Vivaldi, Zen, etc.) and Light Mode apps, and **Dark UI** for dark-first apps and Dark Mode apps. Optional per-app overrides via `"appMethods"` in `config.json`.
   - **Tint**: pure counter-color (best on white/light UI)
   - **Balanced**: softer counter-color for mixed light/dark UI
   - **Dim**: darkens edge brightness while countering pink
