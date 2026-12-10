@@ -24,9 +24,12 @@ INSTALL
 CALIBRATE
 - Look at the screen edges and drag the sliders until the edges match the center.
   Pink = too much red + blue, so start with "Red cut" and "Blue cut".
-- "Overall strength" scales the entire effect; "Max opacity" caps how opaque the
-  translucent edge tint can get (default 6%).
-- "Width" = how far in the tint reaches, "Falloff" + "Falloff shape" = how it fades.
+- Pick a "Color preset" (iMac Pink, Warm Pink, Magenta, Yellow) as a starting point,
+  or fine-tune "Red cut", "Green cut", and "Blue cut" directly.
+- "Overall strength" scales the entire effect; "Max opacity" smoothly caps the
+  peak transparency (default 8%) without flattening the fade.
+- "Width" = how far in the tint reaches, "Falloff" + "Falloff shape" = how it fades,
+  and "Corner balance" adjusts the seamless, non-overlapping corners.
 - "Method" switches between Tint, Balanced, Dim, and Dark UI.
 - Use the per-edge sliders if one side is worse than the others.
 - Tick "Exaggerate ×4" for a moment to see exactly where the band is.

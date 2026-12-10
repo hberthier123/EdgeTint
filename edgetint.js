@@ -30,8 +30,9 @@
 
 ObjC.import('Cocoa');
 ObjC.import('QuartzCore');
+ObjC.import('CoreGraphics');
 
-var VERSION = '1.4';
+var VERSION = '1.5';
 var BUNDLE = $.NSBundle.mainBundle;
 var IS_APP = /\.app$/.test(ObjC.unwrap(BUNDLE.bundlePath)); // packaged applet vs. `osascript edgetint.js`
 var HOME = ObjC.unwrap($.NSHomeDirectory());
@@ -51,19 +52,26 @@ var LEVEL_OVERLAY = 2147483647, LEVEL_PANEL = 1990, LEVEL_BG = 1980;
 var EDGE_NAMES = ['top', 'bottom', 'left', 'right'];
 var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI'];
 var FALLOFFS = ['Smooth', 'Linear', 'Tight', 'Broad'];
+var PRESETS = [
+  ['iMac Pink', { r: 0.10, g: 0.00, b: 0.06 }],
+  ['Warm Pink', { r: 0.12, g: 0.00, b: 0.03 }],
+  ['Magenta',   { r: 0.10, g: 0.00, b: 0.10 }],
+  ['Yellow',    { r: 0.08, g: 0.08, b: 0.00 }]
+];
 var BACKGROUNDS = [['White', 1.0], ['Light', 0.85], ['Mid', 0.6], ['Dark', 0.3], ['Black', 0.0], ['Desktop', -1]];
 var COMPARE_LABELS = ['Whole screen', 'Left half only', 'Right half only'];
 var MENU = { TOGGLE: 1, ADJUST: 2, CMP_LEFT: 3, CMP_RIGHT: 4, LOGIN: 5, QUIT: 6 };
 
 var DEFAULTS = {
-  cut: { r: 0.05, g: 0.0, b: 0.03 },   // how much of each channel to remove at the very edge
+  cut: { r: 0.10, g: 0.0, b: 0.06 },    // how much of each channel to remove at the very edge
   strength: 1.0,                        // master strength multiplier across all edges
-  maxAlpha: 0.06,                       // opacity cap (keeps tint subtle; hard-capped at 0.35 so edges can never turn opaque)
+  maxAlpha: 0.08,                       // smooth peak opacity cap (hard-capped at 0.35 so edges can never turn opaque)
   widthCm: 2.5,                         // band width
   curve: 1.0,                           // falloff shape (higher = hugs the edge more)
   falloff: 0,                           // 0 Smooth, 1 Linear, 2 Tight, 3 Broad
+  corner: 1.0,                          // corner strength multiplier (1.0 = seamless, zero doubling)
   edge: { top: 1, bottom: 1, left: 1, right: 1 },
-  method: 0,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI (all pure translucent layers, no CABackdropLayer)
+  method: 1,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI (all pure translucent layers)
   enabled: true,
   backdropScale: 1.0
 };
@@ -97,6 +105,7 @@ function sanitize(raw) {
   c.widthCm = num(c.widthCm, 0.2, 10, DEFAULTS.widthCm);
   c.curve = num(c.curve, 0.1, 5, DEFAULTS.curve);
   c.falloff = num(c.falloff, 0, FALLOFFS.length - 1, DEFAULTS.falloff) | 0;
+  c.corner = num(c.corner, 0.5, 1.5, DEFAULTS.corner);
   EDGE_NAMES.forEach(function (n) { c.edge[n] = num(c.edge[n], 0, 3, 1); });
   c.method = num(c.method, 0, METHODS.length - 1, DEFAULTS.method) | 0;
   c.backdropScale = num(c.backdropScale, 0.05, 1, 1);
@@ -178,6 +187,8 @@ var statusItem = null, menu = null, menuItems = {};
 var clicks = $.NSMutableArray.array;
 var timer = null;
 
+var screenGeom = { X: 0, Y: 0, W: 2560, H: 1440, w: 94, tx: 0, tw: 2560 };
+
 // ---------- edge windows ----------
 function makeEdge(name) {
   var win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, 10, 10), 0, 2, false);
@@ -185,13 +196,15 @@ function makeEdge(name) {
   win.setBackgroundColor($.NSColor.clearColor); win.setLevel(LEVEL_OVERLAY);
   win.setCollectionBehavior(1 | 16 | 64 | 256); // all spaces, stationary, ignores cycle, fullscreen aux
   win.setReleasedWhenClosed(false);
-  // Pure translucent CAGradientLayer (no CABackdropLayer, no compositingFilter, never alpha=1):
-  // on macOS 27 live displays, CABackdropLayer + blend filters fall back to 100% opaque rectangles.
+  // Pure translucent Display P3 CALayer bitmap (no CABackdropLayer, no compositingFilter, never alpha=1):
+  // avoids macOS 27's opaque backdrop fallback and lets top/bottom render seamless non-overlapping 2D corners.
   var ev = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, 10, 10));
   ev.setWantsLayer(true); ev.setAutoresizingMask(18);
   win.setContentView(ev);
-  var grad = $.CAGradientLayer.layer;
+  var grad = $.CALayer.layer;
   grad.setFrame(ev.layer.bounds);
+  grad.setMagnificationFilter('linear');
+  grad.setMinificationFilter('linear');
   ev.layer.addSublayer(grad);
   edges[name] = { name: name, win: win, ev: ev, grad: grad, container: ev.layer };
 }
@@ -208,17 +221,21 @@ function edgeActive(n) {
 function layout() {
   var scr = primaryScreen();
   var f = scr.frame, X = f.origin.x, Y = f.origin.y, W = f.size.width, H = f.size.height;
-  var w = Math.max(2, Math.round(cfg.widthCm * ptPerCm(scr)));
+  var w = Math.max(2, Math.min(Math.floor(Math.min(W, H) / 2), Math.round(cfg.widthCm * ptPerCm(scr))));
   var half = Math.round(W / 2), tx = X, tw = W;           // top/bottom strips stop at the middle in compare mode
   if (compare === 1) tw = half;
   else if (compare === 2) { tx = X + half; tw = W - half; }
+  var sideH = Math.max(0, H - 2 * w);                     // left/right sit strictly between top and bottom: zero overlap
+  screenGeom = { X: X, Y: Y, W: W, H: H, w: w, tx: tx, tw: tw };
   var rects = {
-    top: [tx, Y + H - w, tw, w], bottom: [tx, Y, tw, w],
-    left: [X, Y, w, H], right: [X + W - w, Y, w, H]
+    top: [tx, Y + H - w, tw, w],
+    bottom: [tx, Y, tw, w],
+    left: [X, Y + w, w, sideH],
+    right: [X + W - w, Y + w, w, sideH]
   };
   EDGE_NAMES.forEach(function (n) {
     var r = rects[n], e = edges[n];
-    e.win.setFrameDisplay($.NSMakeRect(r[0], r[1], r[2], r[3]), true);
+    e.win.setFrameDisplay($.NSMakeRect(r[0], r[1], Math.max(1, r[2]), Math.max(1, r[3])), true);
     e.ev.layoutSubtreeIfNeeded; e.ev.displayIfNeeded;
   });
   if (bgWin) bgWin.setFrameDisplay(remote ? panelScreen().frame : f, true);
@@ -254,58 +271,135 @@ function needsRepair(e) {
   return false;
 }
 
+function falloffValue(t, expEnd) {
+  if (t <= 0) return 1;
+  if (t >= 1) return 0;
+  if (cfg.falloff === 1) return Math.pow(1 - t, cfg.curve);
+  if (cfg.falloff === 2) return (Math.exp(-4 * cfg.curve * t) - expEnd) / (1 - expEnd);
+  if (cfg.falloff === 3) return Math.pow(1 - t * t, cfg.curve);
+  return Math.pow(0.5 + 0.5 * Math.cos(Math.PI * t), cfg.curve); // 1 at edge -> 0 inside, smooth both ends
+}
+
+function alphaCapScale() {
+  var k = cfg.strength * (exaggerate ? 4 : 1);
+  var cap = exaggerate ? Math.min(0.45, cfg.maxAlpha * 4) : cfg.maxAlpha;
+  var maxCut = Math.max(cfg.cut.r, cfg.cut.g, cfg.cut.b);
+  var maxEdge = Math.max(cfg.edge.top, cfg.edge.bottom, cfg.edge.left, cfg.edge.right);
+  var rawPeak = Math.min(1, maxCut * k * maxEdge * Math.max(1, cfg.corner));
+  return { k: k, cap: cap, scale: rawPeak > cap ? cap / rawPeak : 1.0 };
+}
+
 function profile(edgeStrength) {
   var N = 16, out = [];
-  var k = cfg.strength * (exaggerate ? 4 : 1);
+  var st = alphaCapScale();
   var expEnd = Math.exp(-4 * cfg.curve);
   for (var i = 0; i < N; i++) {
     var t = i / (N - 1);
-    var f;
-    if (cfg.falloff === 1) f = Math.pow(1 - t, cfg.curve);
-    else if (cfg.falloff === 2) f = (Math.exp(-4 * cfg.curve * t) - expEnd) / (1 - expEnd);
-    else if (cfg.falloff === 3) f = Math.pow(1 - t * t, cfg.curve);
-    else f = Math.pow(0.5 + 0.5 * Math.cos(Math.PI * t), cfg.curve); // 1 at edge -> 0 inside, smooth both ends
-    var s = edgeStrength * f * k;
+    var s = edgeStrength * falloffValue(t, expEnd) * st.k * st.scale;
     out.push({ t: t, s: s, r: clamp01(1 - s * cfg.cut.r), g: clamp01(1 - s * cfg.cut.g), b: clamp01(1 - s * cfg.cut.b) });
   }
   return out;
 }
 
-function gradientDirection(e) {
-  var flipped = false;
-  try { flipped = !!e.container.contentsAreFlipped; } catch (x) {}
-  var top = flipped ? 0 : 1, bottom = 1 - top;
-  return {
-    top: [[0.5, top], [0.5, bottom]], bottom: [[0.5, bottom], [0.5, top]],
-    left: [[0, 0.5], [1, 0.5]], right: [[1, 0.5], [0, 0.5]]
-  }[e.name];
+var B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+var P3_CS = $.CGColorSpaceCreateWithName($.kCGColorSpaceDisplayP3);
+function u8ToBase64(u8) {
+  var parts = [], len = u8.length;
+  for (var i = 0; i < len; i += 3) {
+    var a = u8[i], b = i + 1 < len ? u8[i + 1] : 0, c = i + 2 < len ? u8[i + 2] : 0;
+    var n = (a << 16) | (b << 8) | c;
+    parts.push(
+      B64_CHARS[(n >> 18) & 63] + B64_CHARS[(n >> 12) & 63] +
+      (i + 1 < len ? B64_CHARS[(n >> 6) & 63] : '=') +
+      (i + 2 < len ? B64_CHARS[n & 63] : '=')
+    );
+  }
+  return parts.join('');
+}
+
+function renderEdgeImage(name) {
+  var g = screenGeom;
+  var isHoriz = name === 'top' || name === 'bottom';
+  var bw = isHoriz ? 384 : 64;
+  var bh = isHoriz ? 24 : 1;
+  var ptr = new Uint8Array(bw * bh * 4);
+
+  var st = alphaCapScale();
+  var expEnd = Math.exp(-4 * cfg.curve);
+  // Tone controls how bright vs. dark the tint color is:
+  //   0 Tint (1.0): pure counter-color, exact on white
+  //   1 Balanced (0.60): softer counter-color for mixed light/dark UI
+  //   2 Dim (0.30): darkens edge brightness while countering pink
+  //   3 Dark UI (0.12): subtle shadow tint that barely lifts dark backgrounds
+  var tone = cfg.method === 1 ? 0.60 : cfg.method === 2 ? 0.30 : cfg.method === 3 ? 0.12 : 1.0;
+  var crCut = cfg.cut.r, cgCut = cfg.cut.g, cbCut = cfg.cut.b;
+  var eTop = cfg.edge.top, eBot = cfg.edge.bottom, eLeft = cfg.edge.left, eRight = cfg.edge.right;
+  var corner = cfg.corner;
+
+  function writePixel(idx, s) {
+    if (s <= 1e-6) return;
+    var pr = clamp01(1 - s * crCut), pg = clamp01(1 - s * cgCut), pb = clamp01(1 - s * cbCut);
+    var m = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
+    var aRaw = 1 - m;
+    if (aRaw < 1e-6) return;
+    var invA = tone / aRaw;
+    var a = Math.min(st.cap, aRaw * st.scale);
+    var a255 = a * 255;
+    ptr[idx]     = Math.round((pr - m) * invA * a255);
+    ptr[idx + 1] = Math.round((pg - m) * invA * a255);
+    ptr[idx + 2] = Math.round((pb - m) * invA * a255);
+    ptr[idx + 3] = Math.round(a255);
+  }
+
+  if (!isHoriz) {
+    var edgeS = name === 'left' ? eLeft : eRight;
+    for (var col = 0; col < bw; col++) {
+      var t = bw > 1 ? col / (bw - 1) : 0;
+      var d = name === 'left' ? t : (1 - t);
+      writePixel(col * 4, edgeS * falloffValue(d, expEnd) * st.k);
+    }
+  } else {
+    var edgeV = name === 'top' ? eTop : eBot;
+    var xOff = g.tx - g.X;
+    var leftOn = compare !== 2, rightOn = compare !== 1;
+    for (var row = 0; row < bh; row++) {
+      var ty = bh > 1 ? row / (bh - 1) : 0;
+      var dV = name === 'top' ? ty : (1 - ty);
+      var uV = 1 - dV;
+      var rowOff = row * bw * 4;
+      for (var col = 0; col < bw; col++) {
+        var px = xOff + (bw > 1 ? (col / (bw - 1)) * g.tw : 0);
+        var uH = 0, edgeH = 0;
+        if (leftOn && px < g.w) { uH = 1 - px / g.w; edgeH = eLeft; }
+        else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; }
+        var s;
+        if (uH <= 0) {
+          s = edgeV * falloffValue(dV, expEnd) * st.k;
+        } else {
+          // Seamless quarter-circle corner blend: matches straight edges identically at seams, zero doubling at corner=1.
+          var r = Math.min(1, Math.sqrt(uV * uV + uH * uH));
+          var wEdge = (uV * edgeV + uH * edgeH) / (uV + uH);
+          var cFactor = 1 + (corner - 1) * (uV * uH);
+          s = wEdge * falloffValue(1 - r, expEnd) * cFactor * st.k;
+        }
+        writePixel(rowOff + col * 4, s);
+      }
+    }
+  }
+
+  var data = $.NSData.alloc.initWithBase64EncodedStringOptions(u8ToBase64(ptr), 0);
+  var prov = $.CGDataProviderCreateWithCFData(data);
+  var cg = $.CGImageCreate(bw, bh, 8, 32, bw * 4, P3_CS, 1, prov, null, true, 0);
+  return $.NSImage.alloc.initWithCGImageSize(cg, $.NSMakeSize(bw, bh));
 }
 
 function configureEdge(e) {
   if (!ensureStructure(e)) return;
   var grad = e.grad;
-  var prof = profile(cfg.edge[e.name]);
-  var dir = gradientDirection(e);
   grad.setFrame(e.container.bounds);
-  grad.setStartPoint($.NSMakePoint(dir[0][0], dir[0][1]));
-  grad.setEndPoint($.NSMakePoint(dir[1][0], dir[1][1]));
-  grad.setValueForKey($(prof.map(function (p) { return p.t; })), 'locations');
   grad.setHidden(false);
   grad.setValueForKey($(), 'compositingFilter');
-
-  // All 4 methods are pure translucent gradients (alpha strictly <= cap), never opaque.
-  // Tone controls how bright vs. dark the tint color is:
-  //   0 Tint (1.0): pure counter-color, exact on white
-  //   1 Balanced (0.55): softer counter-color for mixed light/dark UI
-  //   2 Dim (0.25): darkens edge brightness while countering pink
-  //   3 Dark UI (0.10): subtle shadow tint that barely lifts dark backgrounds
-  var tone = cfg.method === 1 ? 0.55 : cfg.method === 2 ? 0.25 : cfg.method === 3 ? 0.10 : 1.0;
-  var cap = exaggerate ? Math.min(0.45, cfg.maxAlpha * 4) : cfg.maxAlpha;
-  grad.setValueForKey(cgArray(prof.map(function (p) {
-    var m = Math.min(p.r, p.g, p.b), a = 1 - m;
-    if (a < 1e-6) return p3(0, 0, 0, 0);
-    return p3(tone * (p.r - m) / a, tone * (p.g - m) / a, tone * (p.b - m) / a, Math.min(cap, a));
-  })), 'colors');
+  grad.setContents(renderEdgeImage(e.name));
 }
 
 function applyAll() {
@@ -597,7 +691,7 @@ function buildPanel() {
   bgWin.setLevel(LEVEL_BG); bgWin.setOpaque(true); bgWin.setHasShadow(false);
   bgWin.setCollectionBehavior(1 | 16 | 64 | 256); bgWin.setReleasedWhenClosed(false);
 
-  var PW = 520, PH = 720;
+  var PW = 520, PH = 770;
   panel = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, PW, PH), 1 | 2 | 4, 2, false);
   panel.setTitle('EdgeTint: edge color correction');
   panel.setLevel(LEVEL_PANEL); panel.setReleasedWhenClosed(false);
@@ -642,6 +736,7 @@ function buildPanel() {
     ' and drag until the pink band matches the center. Pink means too much red + blue, so cut those.', 20, y, PW - 40, 34, { wrap: true });
 
   section('Strength & color removed at the edge');
+  segRow('preset', 'Color preset', PRESETS.map(function (p) { return p[0]; }));
   sliderRow('strength', 'Overall strength', 0, 3);
   sliderRow('maxAlpha', 'Max opacity', 0.01, 0.35);
   sliderRow('r', 'Red cut', 0, 0.5);
@@ -651,6 +746,7 @@ function buildPanel() {
   section('Band & application');
   sliderRow('width', 'Width', 0.5, 6);
   sliderRow('curve', 'Falloff', 0.4, 3);
+  sliderRow('corner', 'Corner balance', 0.5, 1.5);
   segRow('falloff', 'Falloff shape', FALLOFFS);
   segRow('method', 'Method', METHODS);
 
@@ -677,11 +773,21 @@ function buildPanel() {
   } else panel.center;
 }
 
+function matchingPreset(cut) {
+  for (var i = 0; i < PRESETS.length; i++) {
+    var p = PRESETS[i][1];
+    if (Math.abs(cut.r - p.r) < 0.002 && Math.abs(cut.g - p.g) < 0.002 && Math.abs(cut.b - p.b) < 0.002) return i;
+  }
+  return -1;
+}
 function syncPanelFromState() {
+  lastPreset = matchingPreset(cfg.cut);
+  ui.preset.setSelectedSegment(lastPreset);
   ui.strength.setDoubleValue(cfg.strength);
   ui.maxAlpha.setDoubleValue(cfg.maxAlpha);
   ui.r.setDoubleValue(cfg.cut.r); ui.g.setDoubleValue(cfg.cut.g); ui.b.setDoubleValue(cfg.cut.b);
   ui.width.setDoubleValue(cfg.widthCm); ui.curve.setDoubleValue(cfg.curve);
+  ui.corner.setDoubleValue(cfg.corner);
   ui.falloff.setSelectedSegment(cfg.falloff);
   ui.method.setSelectedSegment(cfg.method);
   EDGE_NAMES.forEach(function (n) { ui[n].setDoubleValue(cfg.edge[n]); });
@@ -712,6 +818,7 @@ function readPanel() {
   c.maxAlpha = r3(ui.maxAlpha.doubleValue);
   c.cut.r = r3(ui.r.doubleValue); c.cut.g = r3(ui.g.doubleValue); c.cut.b = r3(ui.b.doubleValue);
   c.widthCm = r3(ui.width.doubleValue); c.curve = r3(ui.curve.doubleValue);
+  c.corner = r3(ui.corner.doubleValue);
   c.falloff = Number(ui.falloff.selectedSegment);
   c.method = Number(ui.method.selectedSegment);
   EDGE_NAMES.forEach(function (n) { c.edge[n] = r3(ui[n].doubleValue); });
@@ -724,6 +831,7 @@ function updateReadouts() {
   ['r', 'g', 'b'].forEach(function (k) { ui[k + 'Out'].setStringValue('−' + (cfg.cut[k] * 100).toFixed(1) + '%'); });
   ui.widthOut.setStringValue(cfg.widthCm.toFixed(1) + ' cm');
   ui.curveOut.setStringValue(cfg.curve.toFixed(2));
+  ui.cornerOut.setStringValue(Math.round(cfg.corner * 100) + '%');
   EDGE_NAMES.forEach(function (n) { ui[n + 'Out'].setStringValue(Math.round(cfg.edge[n] * 100) + '%'); });
 }
 function endCalibration() {
@@ -737,10 +845,18 @@ function endCalibration() {
   setRate(5);
 }
 
-var lastUIState = '', lastBg = -1, dirtySince = 0;
+var lastUIState = '', lastBg = -1, lastPreset = -1, dirtySince = 0;
 function pollPanel() {
   if (!panel.isVisible) { endCalibration(); return; }
+  var presetSel = Number(ui.preset.selectedSegment);
+  if (presetSel >= 0 && presetSel < PRESETS.length && presetSel !== lastPreset) {
+    lastPreset = presetSel;
+    var pr = PRESETS[presetSel][1];
+    ui.r.setDoubleValue(pr.r); ui.g.setDoubleValue(pr.g); ui.b.setDoubleValue(pr.b);
+  }
   var c = readPanel();
+  var mp = matchingPreset(c.cut);
+  if (mp !== lastPreset) { lastPreset = mp; ui.preset.setSelectedSegment(mp); }
   var ex = Number(ui.exag.state) === 1;
   var cmp = Number(ui.compare.selectedSegment);
   var bgSel = Number(ui.bg.selectedSegment);
@@ -773,7 +889,8 @@ function handoverWanted() {
 function writeHandover() {
   var scr = primaryScreen(), f = scr.frame;
   var o = { screen: [Number(f.size.width), Number(f.size.height)],
-            widthPt: Math.max(2, Math.round(cfg.widthCm * ptPerCm(scr))), edges: {} };
+            widthPt: Math.max(2, Math.round(cfg.widthCm * ptPerCm(scr))),
+            corner: cfg.corner, method: cfg.method, maxAlpha: cfg.maxAlpha, edges: {} };
   EDGE_NAMES.forEach(function (n) { o.edges[n] = profile(cfg.edge[n]).map(function (p) { return [p.r, p.g, p.b]; }); });
   try { ensureDir(); $(JSON.stringify(o)).writeToFileAtomicallyEncodingError(HANDOVER_PATH, true, 4, null); }
   catch (e) { log('handover: ' + e); }
