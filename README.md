@@ -16,7 +16,8 @@ Built with JavaScript for Automation (JXA) + AppKit/CoreAnimation — **no Xcode
   - Left and right strips sit strictly between top and bottom (zero overlapping windows), while top and bottom render Display P3 2D textures with radial quarter-circle corner blending (zero corner doubling).
   - **Corner balance** (`50%`–`150%`, default `100%`) to match or fine-tune corner strength relative to straight edges.
 - **Application methods** (all pure translucent Display P3 layers — no `CABackdropLayer` or blend-mode fallbacks):
-  - **Auto** (default): switches automatically per frontmost app with zero permissions and a smooth cross-fade — uses **Smooth Tint** for browsers (Chrome, Safari, Brave, Arc, Firefox, Edge, Dia, Orion, Vivaldi, Zen, etc.) and Light Mode apps, and **Dark UI** for dark-first apps and Dark Mode apps. Optional per-app overrides via `"appMethods"` in `config.json`.
+  - **Adaptive** (opt-in, requires one-time Screen Recording permission): runs a tiny ~80 KB `edge-luma` helper (`SCScreenshotManager`, 64×36 sample every 0.8s, `<0.2%` CPU) that measures each edge's real brightness independently and smoothly blends between **Smooth Tint** on bright pages and **Dark UI** on dark areas—even per edge (e.g. dark sidebar + white page). Falls back to **Auto** if permission is not granted.
+  - **Auto** (default, zero permissions): switches automatically per frontmost app with a smooth cross-fade — uses **Smooth Tint** for browsers (Chrome, Safari, Brave, Arc, Firefox, Edge, Dia, Orion, Vivaldi, Zen, etc.) and Light Mode apps, and **Dark UI** for dark-first apps and Dark Mode apps. Includes 1-click per-app Bright/Dark pinning in the menu bar.
   - **Tint**: pure counter-color (best on white/light UI)
   - **Balanced**: softer counter-color for mixed light/dark UI
   - **Dim**: darkens edge brightness while countering pink

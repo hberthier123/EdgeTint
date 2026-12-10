@@ -32,7 +32,7 @@ ObjC.import('Cocoa');
 ObjC.import('QuartzCore');
 ObjC.import('CoreGraphics');
 
-var VERSION = '1.6';
+var VERSION = '1.7';
 var BUNDLE = $.NSBundle.mainBundle;
 var IS_APP = /\.app$/.test(ObjC.unwrap(BUNDLE.bundlePath)); // packaged applet vs. `osascript edgetint.js`
 var HOME = ObjC.unwrap($.NSHomeDirectory());
@@ -40,6 +40,7 @@ var CFG_DIR = HOME + '/Library/Application Support/EdgeTint';
 var CFG_PATH = CFG_DIR + '/config.json';
 var LOG_PATH = CFG_DIR + '/edgetint.log';
 var CONTROL_PATH = CFG_DIR + '/control.json';   // written by a controlling copy on another Mac (see header)
+var LUMA_PATH = CFG_DIR + '/luma.json';         // written by edge-luma helper in Adaptive mode
 var HANDOVER_REQUEST = CFG_DIR + '/handover-request', HANDOVER_PATH = CFG_DIR + '/handover.json'; // see header
 var AGENT_LABEL = 'local.edgetint';
 var AGENT_PATH = HOME + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist';
@@ -50,7 +51,7 @@ var AGENT_PATH = HOME + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist';
 // follow native full-screen Spaces. The calibration windows stay far below.
 var LEVEL_OVERLAY = 2147483647, LEVEL_PANEL = 1990, LEVEL_BG = 1980;
 var EDGE_NAMES = ['top', 'bottom', 'left', 'right'];
-var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI', 'Auto'];
+var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI', 'Auto', 'Adaptive'];
 var BROWSER_BUNDLES = {
   'com.apple.Safari': 1, 'com.apple.SafariTechnologyPreview': 1,
   'com.google.Chrome': 1, 'com.google.Chrome.canary': 1, 'com.google.Chrome.beta': 1,
@@ -212,6 +213,9 @@ var calibrating = false;
 var handedOver = false, handoverWritten = 0; // the DualScreen viewer draws the correction (see header)
 var lastScreenKey = '';
 var lastFrontBundle = '', lastFrontName = '', lastAutoMethod = 1;
+var lumaTask = null, lumaSeen = 0, lumaMissing = false;
+var lumaState = { ok: false, permission: true, top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
+var edgeTone = { top: 0.6, bottom: 0.6, left: 0.6, right: 0.6 };
 var statusItem = null, menu = null, menuItems = {};
 var clicks = $.NSMutableArray.array;
 var timer = null;
@@ -248,18 +252,90 @@ function detectAutoMethod() {
   return isSystemDark() ? 3 : 0;                  // Other apps -> Dark UI in Dark Mode, Smooth Tint in Light Mode
 }
 function effectiveMethod() {
-  if (cfg.method !== 4) return cfg.method;
-  lastAutoMethod = detectAutoMethod();
-  return lastAutoMethod;
+  if (cfg.method === 4 || (cfg.method === 5 && !lumaState.ok)) {
+    lastAutoMethod = detectAutoMethod();
+    return lastAutoMethod;
+  }
+  return cfg.method;
 }
 function effectiveFalloff() {
-  // In Auto mode, bright apps (Tint) always use Smooth falloff
+  // In Auto/Adaptive mode, bright edges always use Smooth falloff
   if (cfg.method === 4 && effectiveMethod() === 0) return 0;
+  if (cfg.method === 5 && lumaState.ok) return 0;
   return cfg.falloff;
+}
+function lumaHelperPath() {
+  if (IS_APP) {
+    var p = ObjC.unwrap(BUNDLE.resourcePath) + '/edge-luma';
+    if ($.NSFileManager.defaultManager.isExecutableFileAtPath(p)) return p;
+  }
+  var dev = HOME + '/EdgeTint/build/edge-luma';
+  if ($.NSFileManager.defaultManager.isExecutableFileAtPath(dev)) return dev;
+  return null;
+}
+function lumaToTone(L) {
+  var u = clamp01((L - 0.22) / (0.62 - 0.22));
+  var s = u * u * (3 - 2 * u);
+  return 0.12 + s * (1.0 - 0.12);
+}
+function stopLumaHelper() {
+  if (lumaTask) {
+    try { if (lumaTask.isRunning) lumaTask.terminate; } catch (e) {}
+    lumaTask = null;
+  }
+}
+function syncLumaHelper() {
+  var wanted = !remote && cfg.enabled && !handedOver && cfg.method === 5;
+  if (!wanted) { stopLumaHelper(); return; }
+  if (lumaTask && lumaTask.isRunning) return;
+  var bin = lumaHelperPath();
+  if (!bin) { lumaMissing = true; lumaState.ok = false; return; }
+  lumaMissing = false;
+  try {
+    ensureDir();
+    var t = $.NSTask.alloc.init;
+    t.setLaunchPath(bin);
+    t.setArguments($(['--interval', '150', '--out', LUMA_PATH]));
+    t.setStandardOutput($.NSFileHandle.fileHandleWithNullDevice);
+    t.setStandardError($.NSFileHandle.fileHandleWithNullDevice);
+    t.launch;
+    lumaTask = t;
+  } catch (e) { log('edge-luma: ' + e); lumaTask = null; }
+}
+function pollLuma() {
+  syncLumaHelper();
+  if (cfg.method !== 5 || !cfg.enabled || remote || handedOver) return;
+  var a = $.NSFileManager.defaultManager.attributesOfItemAtPathError(LUMA_PATH, null);
+  if (a.isNil()) return;
+  var d = a.objectForKey('NSFileModificationDate');
+  var st = d.isNil() ? 0 : Number(d.timeIntervalSince1970);
+  if (!st || st === lumaSeen) return;
+  lumaSeen = st;
+  try {
+    var txt = $.NSString.stringWithContentsOfFileEncodingError(LUMA_PATH, 4, null);
+    if (txt.isNil()) return;
+    var o = JSON.parse(ObjC.unwrap(txt));
+    if (o.ok) {
+      var wasOk = lumaState.ok;
+      lumaState.ok = true; lumaState.permission = true;
+      var changed = !wasOk;
+      EDGE_NAMES.forEach(function (n) {
+        var lv = clamp01(Number(o[n]));
+        lumaState[n] = lv;
+        var nt = lumaToTone(lv);
+        if (Math.abs(nt - edgeTone[n]) >= 0.03) { edgeTone[n] = nt; changed = true; }
+      });
+      if (changed) { crossfadeEdges(); updateMenuState(); }
+    } else if (o.permission === false) {
+      var changedPerm = lumaState.permission !== false || lumaState.ok;
+      lumaState.ok = false; lumaState.permission = false;
+      if (changedPerm) { crossfadeEdges(); updateMenuState(); }
+    }
+  } catch (e) {}
 }
 function crossfadeEdges() {
   $.CATransaction.begin;
-  $.CATransaction.setAnimationDuration(0.25);
+  $.CATransaction.setAnimationDuration(0.12);
   try {
     EDGE_NAMES.forEach(function (n) {
       var e = edges[n];
@@ -268,7 +344,8 @@ function crossfadeEdges() {
   } finally { $.CATransaction.commit; }
 }
 function autoMethodTick() {
-  if (cfg.method !== 4 || remote) return;
+  pollLuma();
+  if ((cfg.method !== 4 && !(cfg.method === 5 && !lumaState.ok)) || remote) return;
   var prevBid = lastFrontBundle;
   var next = detectAutoMethod();
   var appChanged = lastFrontBundle !== prevBid;
@@ -411,8 +488,8 @@ function u8ToBase64(u8) {
 function renderEdgeImage(name) {
   var g = screenGeom;
   var isHoriz = name === 'top' || name === 'bottom';
-  var bw = isHoriz ? 384 : 64;
-  var bh = isHoriz ? 24 : 1;
+  var bw = isHoriz ? 256 : 48;
+  var bh = isHoriz ? 16 : 1;
   var ptr = new Uint8Array(bw * bh * 4);
 
   var st = alphaCapScale();
@@ -424,18 +501,19 @@ function renderEdgeImage(name) {
   //   2 Dim (0.30): darkens edge brightness while countering pink
   //   3 Dark UI (0.12): subtle shadow tint that barely lifts dark backgrounds
   var em = effectiveMethod();
-  var tone = em === 1 ? 0.60 : em === 2 ? 0.30 : em === 3 ? 0.12 : 1.0;
+  var adaptiveOn = cfg.method === 5 && lumaState.ok;
+  var baseTone = em === 1 ? 0.60 : em === 2 ? 0.30 : em === 3 ? 0.12 : 1.0;
   var crCut = cfg.cut.r, cgCut = cfg.cut.g, cbCut = cfg.cut.b;
   var eTop = cfg.edge.top, eBot = cfg.edge.bottom, eLeft = cfg.edge.left, eRight = cfg.edge.right;
   var corner = cfg.corner;
 
-  function writePixel(idx, s) {
+  function writePixel(idx, s, pxTone) {
     if (s <= 1e-6) return;
     var pr = clamp01(1 - s * crCut), pg = clamp01(1 - s * cgCut), pb = clamp01(1 - s * cbCut);
     var m = pr < pg ? (pr < pb ? pr : pb) : (pg < pb ? pg : pb);
     var aRaw = 1 - m;
     if (aRaw < 1e-6) return;
-    var invA = tone / aRaw;
+    var invA = pxTone / aRaw;
     var a = Math.min(st.cap, aRaw * st.scale);
     var a255 = a * 255;
     ptr[idx]     = Math.round((pr - m) * invA * a255);
@@ -446,13 +524,15 @@ function renderEdgeImage(name) {
 
   if (!isHoriz) {
     var edgeS = name === 'left' ? eLeft : eRight;
+    var sideTone = adaptiveOn ? edgeTone[name] : baseTone;
     for (var col = 0; col < bw; col++) {
       var t = bw > 1 ? col / (bw - 1) : 0;
       var d = name === 'left' ? t : (1 - t);
-      writePixel(col * 4, edgeS * falloffValue(d, expEnd, fo) * st.k);
+      writePixel(col * 4, edgeS * falloffValue(d, expEnd, fo) * st.k, sideTone);
     }
   } else {
     var edgeV = name === 'top' ? eTop : eBot;
+    var toneV = adaptiveOn ? edgeTone[name] : baseTone;
     var xOff = g.tx - g.X;
     var leftOn = compare !== 2, rightOn = compare !== 1;
     for (var row = 0; row < bh; row++) {
@@ -462,20 +542,21 @@ function renderEdgeImage(name) {
       var rowOff = row * bw * 4;
       for (var col = 0; col < bw; col++) {
         var px = xOff + (bw > 1 ? (col / (bw - 1)) * g.tw : 0);
-        var uH = 0, edgeH = 0;
-        if (leftOn && px < g.w) { uH = 1 - px / g.w; edgeH = eLeft; }
-        else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; }
-        var s;
+        var uH = 0, edgeH = 0, toneH = toneV;
+        if (leftOn && px < g.w) { uH = 1 - px / g.w; edgeH = eLeft; toneH = adaptiveOn ? edgeTone.left : baseTone; }
+        else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; toneH = adaptiveOn ? edgeTone.right : baseTone; }
+        var s, pxTone = toneV;
         if (uH <= 0) {
           s = edgeV * falloffValue(dV, expEnd, fo) * st.k;
         } else {
           // Seamless quarter-circle corner blend: matches straight edges identically at seams, zero doubling at corner=1.
           var r = Math.min(1, Math.sqrt(uV * uV + uH * uH));
           var wEdge = (uV * edgeV + uH * edgeH) / (uV + uH);
+          if (adaptiveOn) pxTone = (uV * toneV + uH * toneH) / (uV + uH);
           var cFactor = 1 + (corner - 1) * (uV * uH);
           s = wEdge * falloffValue(1 - r, expEnd, fo) * cFactor * st.k;
         }
-        writePixel(rowOff + col * 4, s);
+        writePixel(rowOff + col * 4, s, pxTone);
       }
     }
   }
@@ -648,8 +729,8 @@ function pollControl() {
     }
   }
   maybeSave();
-  // Follow a dragged slider at 20 Hz; 5 Hz the rest of the time.
-  var hz = calibrating ? 30 : now < fastUntil ? 20 : 5;
+  // Follow a dragged slider at 30 Hz; Adaptive mode at 15 Hz for snappy transitions; 5 Hz otherwise.
+  var hz = calibrating ? 30 : (now < fastUntil ? 20 : (cfg.method === 5 && cfg.enabled ? 15 : 5));
   if (hz !== tickHz) setRate(hz);
 }
 
@@ -692,7 +773,17 @@ function addMenuItem(title, tag) {
 }
 function titleText() {
   if (!remote) {
-    var mLabel = cfg.method === 4 ? ('Auto → ' + METHODS[effectiveMethod()]) : METHODS[cfg.method];
+    var mLabel;
+    if (cfg.method === 5) {
+      mLabel = lumaState.ok ? 'Adaptive (per-edge)'
+        : !lumaState.permission ? 'Adaptive — allow Screen Recording'
+        : lumaMissing ? 'Adaptive → Auto'
+        : 'Adaptive…';
+    } else if (cfg.method === 4) {
+      mLabel = 'Auto → ' + METHODS[effectiveMethod()];
+    } else {
+      mLabel = METHODS[cfg.method];
+    }
     return 'EdgeTint ' + VERSION + ' (' + mLabel + ', ' + Math.round(cfg.strength * 100) + '%)';
   }
   return 'EdgeTint ' + VERSION + ': controlling ' + remoteName() + (remoteOK ? '' : ' (not reachable)');
@@ -774,6 +865,7 @@ function handleMenu(tag) {
   else if (tag === MENU.CMP_RIGHT) setCompare(compare === 2 ? 0 : 2);
   else if (tag === MENU.LOGIN) { setLoginEnabled(!loginEnabled()); updateMenuState(); }
   else if (tag === MENU.QUIT) {
+    stopLumaHelper();
     saveCfg(cfg);
     if (handedOver) endHandover();
     if (remote && (exaggerate || compare !== 0)) { exaggerate = false; compare = 0; remotePushSync(); } // hand the screen back whole
@@ -812,7 +904,7 @@ function buildPanel() {
   bgWin.setLevel(LEVEL_BG); bgWin.setOpaque(true); bgWin.setHasShadow(false);
   bgWin.setCollectionBehavior(1 | 16 | 64 | 256); bgWin.setReleasedWhenClosed(false);
 
-  var PW = 520, PH = 770;
+  var PW = 550, PH = 770;
   panel = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, PW, PH), 1 | 2 | 4, 2, false);
   panel.setTitle('EdgeTint: edge color correction');
   panel.setLevel(LEVEL_PANEL); panel.setReleasedWhenClosed(false);
@@ -832,18 +924,18 @@ function buildPanel() {
   function sliderRow(key, title, min, max) {
     y -= 30;
     addLabel(title, 28, y + 2, 120, 18);
-    var s = $.NSSlider.alloc.initWithFrame($.NSMakeRect(150, y, 270, 24));
+    var s = $.NSSlider.alloc.initWithFrame($.NSMakeRect(150, y, 300, 24));
     s.setMinValue(min); s.setMaxValue(max); s.setContinuous(true);
     cv.addSubview(s);
     ui[key] = s;
-    ui[key + 'Out'] = addLabel('', 430, y + 2, 75, 18);
+    ui[key + 'Out'] = addLabel('', 460, y + 2, 75, 18);
   }
   function segRow(key, title, labels) {
     y -= 34;
     addLabel(title, 20, y + 4, 125, 18, { bold: true });
-    var sc = $.NSSegmentedControl.alloc.initWithFrame($.NSMakeRect(150, y, 350, 26));
+    var sc = $.NSSegmentedControl.alloc.initWithFrame($.NSMakeRect(150, y, 380, 26));
     sc.setSegmentCount(labels.length); sc.setTrackingMode(0);
-    labels.forEach(function (lb, i) { sc.setLabelForSegment(lb, i); sc.setWidthForSegment(Math.floor(340 / labels.length), i); });
+    labels.forEach(function (lb, i) { sc.setLabelForSegment(lb, i); sc.setWidthForSegment(Math.floor(372 / labels.length), i); });
     cv.addSubview(sc); ui[key] = sc;
   }
   function checkbox(key, title, x, yy) {
@@ -886,7 +978,7 @@ function buildPanel() {
   checkbox('exag', 'Exaggerate ×4 (sanity check)', 270, y);
 
   y -= 44;
-  addLabel('Auto uses Smooth Tint for browsers & Light Mode apps, and Dark UI for dark-mode/dark apps (with a smooth cross-fade). Max opacity caps transparency for all methods.', 20, y, PW - 40, 42, { wrap: true, small: true });
+  addLabel('Auto switches per app (zero permissions). Adaptive samples each screen edge (needs Screen Recording) to blend Smooth Tint on bright pages and Dark UI on dark areas per edge.', 20, y, PW - 40, 42, { wrap: true, small: true });
 
   if (remote) {
     var vf = scr.visibleFrame;

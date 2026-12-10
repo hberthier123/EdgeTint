@@ -27,6 +27,13 @@ iconutil -c icns "$ICONSET" -o "$BUILD/EdgeTint.icns"
 echo "› app bundle (stay-open JavaScript applet)"
 osacompile -l JavaScript -s -o "$APP" "$ROOT/edgetint.js"
 cp "$BUILD/EdgeTint.icns" "$APP/Contents/Resources/applet.icns"
+
+if command -v swiftc >/dev/null 2>&1 && [[ -f "$ROOT/packaging/edge-luma.swift" ]]; then
+  echo "› adaptive screen helper (edge-luma)"
+  ARCH=$(uname -m)
+  swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" \
+    "$ROOT/packaging/edge-luma.swift" -o "$APP/Contents/Resources/edge-luma"
+fi
 PL="$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$PL"
 plutil -replace CFBundleName -string "EdgeTint" "$PL"
