@@ -1,14 +1,12 @@
-EdgeTint
-========
+EdgeTint — Digital edge de-mura for macOS
+=========================================
 
-Fixes the pink / magenta tint along the edges of iMac 5K displays (the 2015–2017
-27" panels are known for it) by gently pulling red and blue down in a soft band
-around the screen edges, so the edges match the center again. The middle of the
-screen is never touched.
+If the same white page looks neutral in the center but pink, green or yellow
+near the bezel, EdgeTint can soften that color cast. Tune the affected edges
+without changing the center or the other displays on your Mac.
 
-It is a software counter-tint, not a repair: it can't fix ghosting / image
-retention, and it only helps if the tint stays in the same place.
-
+This is reversible software compensation, not a panel repair. It cannot fix
+image retention, dead pixels or backlight bleed.
 
 INSTALL
 1. Drag EdgeTint.app onto the Applications folder.
@@ -17,13 +15,17 @@ INSTALL
      - macOS 13 Ventura and earlier: right-click EdgeTint.app > Open > Open.
      - macOS 14+: try to open it once, then go to System Settings > Privacy &
        Security, scroll down and click "Open Anyway".
-3. EdgeTint starts in the menu bar with correction off. Click the menu bar icon
-   to turn it on or open "Adjust Edge Color…".
+3. EdgeTint remembers one display. On first launch it selects a single native
+   5120 × 2880 display if detected. Otherwise choose the affected display.
+   Cancel leaves correction off. Use Choose Display… to switch later.
+4. Open Adjust Edge Color… and enable Correction On. If the display is mirrored
+   or cannot be identified uniquely, correction pauses. Unmirror it or disconnect
+   duplicate displays and choose again.
 
 
 CALIBRATE
 - Look at the screen edges and drag the sliders until the edges match the center.
-  Pink = too much red + blue, so start with "Red cut" and "Blue cut".
+  For pink, start with Red and Blue cut. For green, start with Green cut.
 - Pick a "Color preset" (iMac Pink, Warm Pink, Magenta, Yellow) as a starting point,
   or fine-tune "Red cut", "Green cut", and "Blue cut" directly.
 - "Overall strength" scales the entire effect; "Max opacity" smoothly caps the
@@ -31,8 +33,10 @@ CALIBRATE
 - "Width" = how far in the tint reaches, "Falloff" + "Falloff shape" = how it fades,
   and "Corner balance" adjusts the seamless, non-overlapping corners.
 - "Method" switches between Tint, Balanced, Dim, Dark UI, Auto (per-app, zero
-  permissions), and Adaptive (measures each screen edge's real brightness every
-  0.8s; requires one-time Screen Recording permission).
+  permissions), Adaptive (follows brightness in 46 zones around the
+  edges), and Exact (corrects each edge pixel while keeping the center live).
+  Adaptive and Exact need macOS 14+ and Screen Recording permission. In Exact, fast motion
+  can briefly leave a faint colored fringe at the edges.
 - Use the per-edge sliders if one side is worse than the others.
 - Tick "Exaggerate ×4" for a moment to see exactly where the band is.
 - Switch "Test background" between White / Light / Mid / Desktop to check it on
@@ -41,6 +45,7 @@ CALIBRATE
 
 
 MENU BAR ICON (the small rectangle at the top right)
+- Choose Display… .............. select one external or built-in display
 - Correction On ................ turn the fix on/off
 - Adjust Edge Color… ........... reopen the sliders
 - Compare: Correct Left/Right Half Only ... corrects just one half of the screen,

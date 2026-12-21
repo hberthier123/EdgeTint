@@ -28,11 +28,17 @@ echo "› app bundle (stay-open JavaScript applet)"
 osacompile -l JavaScript -s -o "$APP" "$ROOT/edgetint.js"
 cp "$BUILD/EdgeTint.icns" "$APP/Contents/Resources/applet.icns"
 
-if command -v swiftc >/dev/null 2>&1 && [[ -f "$ROOT/packaging/edge-luma.swift" ]]; then
-  echo "› adaptive screen helper (edge-luma)"
-  ARCH=$(uname -m)
-  swiftc -O -parse-as-library -target "${ARCH}-apple-macos14.0" \
-    "$ROOT/packaging/edge-luma.swift" -o "$APP/Contents/Resources/edge-luma"
+if command -v swiftc >/dev/null 2>&1; then
+  echo "› universal Adaptive and Exact helpers"
+  for arch in arm64 x86_64; do
+    swiftc -O -parse-as-library -target "${arch}-apple-macos14.0" \
+      "$ROOT/packaging/edge-luma.swift" -o "$BUILD/edge-luma-$arch"
+    swiftc -O -swift-version 5 -target "${arch}-apple-macos14.0" \
+      "$ROOT/packaging/edge-exact.swift" -o "$BUILD/edge-exact-$arch"
+  done
+  for helper in edge-luma edge-exact; do
+    lipo -create "$BUILD/$helper-arm64" "$BUILD/$helper-x86_64" -output "$APP/Contents/Resources/$helper"
+  done
 fi
 PL="$APP/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" "$PL"
@@ -42,7 +48,7 @@ plutil -replace CFBundleShortVersionString -string "$VERSION" "$PL"
 plutil -replace CFBundleVersion -string "$VERSION" "$PL"
 plutil -replace LSUIElement -bool YES "$PL"                      # menu bar app: no Dock icon
 plutil -replace LSMinimumSystemVersion -string "11.0" "$PL"
-plutil -replace NSHumanReadableCopyright -string "Counter-tints the pink edges of iMac 5K displays." "$PL"
+plutil -replace NSHumanReadableCopyright -string "Digital de-mura for tinted display edges." "$PL"
 
 echo "› ad-hoc signature"
 xattr -cr "$APP"

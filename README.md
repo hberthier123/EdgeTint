@@ -1,53 +1,52 @@
-# EdgeTint
+# EdgeTint — digital de-mura for macOS
 
-A lightweight macOS menu bar app that counter-tints the pink/magenta edge glow on aging iMac 5K (and similar LCD) displays by overlaying a soft, translucent band along the screen edges. The center of the screen is never touched.
+**Keep the monitor. Lose the pink border.**
 
-Built with JavaScript for Automation (JXA) + AppKit/CoreAnimation — **no Xcode required** to build or run.
+Drag a white window from the middle of your screen to the edge. If the page turns pink, yellow or green near the bezel, changing the whole display’s white balance will shift the good pixels too. EdgeTint lets you correct just the edges, one side at a time.
 
-## Features
+[**Download for Mac →**](https://github.com/hberthier123/EdgeTint/releases/latest) · [Calibrate your display](#calibrate-your-display) · [How it works](#how-it-works)
 
-- **Starts off by default**: launches quietly in the menu bar with no color applied until you turn it on.
-- **Strength & color controls**:
-  - **Color presets** (`iMac Pink`, `Warm Pink`, `Magenta`, `Yellow`) plus **Red / Green / Blue cut** (`0%`–`50%`)
-  - **Overall strength** (`0%`–`300%`) master multiplier
-  - **Max opacity** (`1%`–`35%`, default `8%`) smooth peak transparency cap across all methods (scales the curve cleanly with no flat-band clipping)
-  - **Per-edge strength** (`Top`, `Bottom`, `Left`, `Right`, `0%`–`200%`)
-- **Seamless non-overlapping corners**:
-  - Left and right strips sit strictly between top and bottom (zero overlapping windows), while top and bottom render Display P3 2D textures with radial quarter-circle corner blending (zero corner doubling).
-  - **Corner balance** (`50%`–`150%`, default `100%`) to match or fine-tune corner strength relative to straight edges.
-- **Application methods** (all pure translucent Display P3 layers — no `CABackdropLayer` or blend-mode fallbacks):
-  - **Adaptive** (opt-in, requires one-time Screen Recording permission): runs a tiny ~80 KB `edge-luma` helper (`SCScreenshotManager`, 64×36 sample every 0.8s, `<0.2%` CPU) that measures each edge's real brightness independently and smoothly blends between **Smooth Tint** on bright pages and **Dark UI** on dark areas—even per edge (e.g. dark sidebar + white page). Falls back to **Auto** if permission is not granted.
-  - **Auto** (default, zero permissions): switches automatically per frontmost app with a smooth cross-fade — uses **Smooth Tint** for browsers (Chrome, Safari, Brave, Arc, Firefox, Edge, Dia, Orion, Vivaldi, Zen, etc.) and Light Mode apps, and **Dark UI** for dark-first apps and Dark Mode apps. Includes 1-click per-app Bright/Dark pinning in the menu bar.
-  - **Tint**: pure counter-color (best on white/light UI)
-  - **Balanced**: softer counter-color for mixed light/dark UI
-  - **Dim**: darkens edge brightness while countering pink
-  - **Dark UI**: subtle edge vignette that avoids lifting dark backgrounds
-- **Band & falloff**: adjustable **Width** (`cm`), **Falloff** curve, and **Falloff shape** (`Smooth`, `Linear`, `Tight`, `Broad`).
-- **Calibration tools**: A/B toggle, `Exaggerate ×4` sanity check, left/right half **Compare** mode, and optional **Test background** (`White`, `Light`, `Mid`, `Dark`, `Black`, or `Desktop`).
-- **Remote control (optional)**: control another Mac's EdgeTint over SSH via `config.json`.
+![Illustration of the same white page before and after reducing a pink edge cast](docs/edge-tint.svg)
 
-## Build & Install
+Originally made for a converted 27-inch iMac 5K, EdgeTint works with **external monitors and built-in Mac displays**. No specific brand, resolution, controller board or colorimeter is required. It’s a menu bar app: switch it off and you’re back to the original image.
 
-Requires macOS 11+ (uses only built-in `osacompile`, `sips`, `iconutil`, `codesign`, and `hdiutil`):
+## Pick one display
 
-```zsh
-./build.sh
+1. Download the DMG, drag **EdgeTint** into Applications and open it. The build is ad-hoc signed, not Apple-notarized. If macOS blocks it, review the source or build it yourself before using **System Settings → Privacy & Security → Open Anyway**.
+2. EdgeTint remembers your display. With no saved choice, it selects a single identifiable screen running in native **5120 × 2880** mode. No 5K detected, a scaled mode, or several candidates? **Choose the screen with the tint.** Cancel to leave correction off.
+3. Use **Choose Display…** in the menu bar to switch. Correction starts off at launch. If your display disconnects, EdgeTint pauses instead of moving the effect to the main screen. Mirrored screens and indistinguishable duplicates are excluded.
+
+## Calibrate your display
+
+Open **Adjust Edge Color…**, select **White** as the test background and turn on **Correction**. Use the center as your reference.
+
+- **Match the color.** For pink edges, start with *iMac Pink* and adjust red and blue cut. For a green cast, reduce green. For warm yellow corners, try *Yellow*.
+- **Match the shape.** Set the width to where the tint stops. Adjust the fade and corner balance. If only the left edge is affected, turn the other three down to zero.
+- **Check the result.** Use **Compare** to correct just half the screen. Check gray, dark and desktop backgrounds before closing the panel. Settings save automatically and are shared when you switch displays.
+
+## How it works
+
+De-mura means compensating for uneven color or brightness across a panel. EdgeTint applies a manually tuned correction in software, not a factory calibration map or a firmware change. The center stays untouched.
+
+**Auto** is the default. It chooses a light or dark correction by app and macOS appearance, without reading screen pixels. Pin a preference per app or choose **Tint**, **Balanced**, **Dim** or **Dark UI** directly.
+
+**Adaptive** samples brightness in 46 zones around the perimeter. A dark sidebar and a white document can receive different strengths along the same edge.
+
+**Exact** uses ScreenCaptureKit and Metal to calculate separate red, green and blue adjustments for each edge pixel in linear light. Black stays black. Fast motion can briefly show a colored fringe, and capture adds GPU work. Protected video may not be corrected.
+
+The base app runs on macOS 11+. Adaptive and Exact need macOS 14+ and Screen Recording permission; they fall back to Auto when unavailable. Processing is local. Screenshots and screen sharing may include the correction.
+
+**Best for a stationary edge cast.** EdgeTint cannot repair the panel, remove image retention, restore dead pixels or eliminate backlight bleed. It is not a substitute for measured color calibration.
+
+## Build and test
+
+Run `./build.sh` on macOS with Apple Command Line Tools for the Swift helpers. The app, DMG and ZIP are written to `dist/`. For the overlay modes alone, run `./edgetint run` or `./edgetint adjust` directly from source; `./edgetint stop` quits it.
+
+```sh
+node tests/displays.js
+swift tests/exact.swift
+swiftc -D TESTING packaging/edge-luma.swift tests/adaptive.swift -o build/edge-samples
+build/edge-samples | node tests/adaptive.js
 ```
 
-This creates `dist/EdgeTint.app`, `dist/EdgeTint-<version>.dmg`, and `dist/EdgeTint-<version>.zip`. Drag `EdgeTint.app` into `/Applications` and launch it.
-
-Or run directly from source without building an app bundle:
-
-```zsh
-./edgetint run      # start in menu bar
-./edgetint adjust   # start with calibration panel open
-./edgetint stop     # stop
-```
-
-## Configuration
-
-Settings are saved automatically to:
-
-```
-~/Library/Application Support/EdgeTint/config.json
-```
+Settings and display pairing live in `~/Library/Application Support/EdgeTint/` (`config.json` and `target.json`). For optional SSH remote control and removal instructions, see the [installation guide](packaging/Read%20Me.txt).

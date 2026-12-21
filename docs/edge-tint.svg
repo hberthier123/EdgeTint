@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 410" role="img" aria-labelledby="title">
+  <title id="title">Illustration of the same white page with a pink edge cast and with the cast reduced</title>
+  <defs>
+    <linearGradient id="fade"><stop stop-color="#ff88b3" stop-opacity=".56"/><stop offset="1" stop-color="#ff88b3" stop-opacity="0"/></linearGradient>
+    <g id="page">
+      <rect width="484" height="266" rx="14" fill="#181a24" stroke="#464857" stroke-width="2"/>
+      <rect x="10" y="10" width="464" height="246" rx="5" fill="#fafafc"/>
+      <path d="M10 43H474 M104 43V256" stroke="#dddfe5"/>
+      <g fill="#cacdd8"><circle cx="29" cy="27" r="4"/><circle cx="43" cy="27" r="4"/><circle cx="57" cy="27" r="4"/></g>
+      <path d="M29 73h50m-50 17h41m-41 17h56m-56 17h32M151 129h259m-259 16h226m-226 16h243m-243 16h145" fill="none" stroke="#d9dce5" stroke-width="6" stroke-linecap="round"/>
+      <rect x="148" y="84" width="144" height="16" rx="5" fill="#353a49"/>
+    </g>
+    <g id="cast" fill="url(#fade)"><path d="M0 0h46v246H0z"/><path transform="translate(464 0) scale(-1 1)" d="M0 0h46v246H0z"/><path transform="translate(464 0) rotate(90)" d="M0 0h46v464H0z"/><path transform="translate(0 246) rotate(-90)" d="M0 0h46v464H0z"/></g>
+  </defs>
+  <rect width="1120" height="410" rx="22" fill="#10111a"/>
+  <use href="#page" x="50" y="65"/><use href="#cast" x="60" y="75"/>
+  <use href="#page" x="586" y="65"/><use href="#cast" x="596" y="75" opacity=".1"/>
+  <g font-family="Helvetica,Arial,sans-serif" font-weight="600" font-size="17" text-anchor="middle">
+    <text x="292" y="43" fill="#ffb1ce">Tinted edges</text><text x="828" y="43" fill="#9de8dc">With EdgeTint</text>
+    <text x="560" y="375" font-size="15" font-weight="400" fill="#b3b6c8">Illustration only · Results depend on the panel and calibration</text>
+  </g>
+</svg>

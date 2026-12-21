@@ -1,4 +1,4 @@
-// EdgeTint: cancels the pink/magenta edge tint on the iMac 5K panel by
+// EdgeTint: digital edge de-mura for the selected display by
 // scaling down red/blue (or any channel) in a soft band along the screen edges.
 //
 // Run with:  osascript -l JavaScript edgetint.js [run|calibrate|selftest|login-on|login-off]
@@ -24,6 +24,11 @@
 // size and band width in points and, per edge, the 16 gradient colours it would have drawn. The viewer applies them
 // only while handover.json is fresh. When the requests stop, the windows come back.
 //
+// Exact: the edge-exact helper (packaging/edge-exact.swift) samples the edge bands and draws just the correction
+// in four edge windows of its own. It calculates the edge gains in linear light. EdgeTint writes what it would draw to
+// exact.json (the same per-edge gradients as handover.json, plus on/off and the compare half), hides its own edge
+// windows while the helper runs, and shows them again (as Auto) when the helper can't run.
+//
 // JXA notes: ObjC.registerSubclass hangs on this machine, so menu items target an
 // NSMutableArray with action addObject: (each click appends the clicked item) and a
 // timer polls it. NSInteger values come back as strings, so they go through Number().
@@ -32,7 +37,7 @@ ObjC.import('Cocoa');
 ObjC.import('QuartzCore');
 ObjC.import('CoreGraphics');
 
-var VERSION = '1.7';
+var VERSION = '2.0.0';
 var BUNDLE = $.NSBundle.mainBundle;
 var IS_APP = /\.app$/.test(ObjC.unwrap(BUNDLE.bundlePath)); // packaged applet vs. `osascript edgetint.js`
 var HOME = ObjC.unwrap($.NSHomeDirectory());
@@ -42,6 +47,7 @@ var LOG_PATH = CFG_DIR + '/edgetint.log';
 var CONTROL_PATH = CFG_DIR + '/control.json';   // written by a controlling copy on another Mac (see header)
 var LUMA_PATH = CFG_DIR + '/luma.json';         // written by edge-luma helper in Adaptive mode
 var HANDOVER_REQUEST = CFG_DIR + '/handover-request', HANDOVER_PATH = CFG_DIR + '/handover.json'; // see header
+var EXACT_PATH = CFG_DIR + '/exact.json', EXACT_STATUS_PATH = CFG_DIR + '/exact-status.json'; // Exact (see header)
 var AGENT_LABEL = 'local.edgetint';
 var AGENT_PATH = HOME + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist';
 
@@ -51,7 +57,7 @@ var AGENT_PATH = HOME + '/Library/LaunchAgents/' + AGENT_LABEL + '.plist';
 // follow native full-screen Spaces. The calibration windows stay far below.
 var LEVEL_OVERLAY = 2147483647, LEVEL_PANEL = 1990, LEVEL_BG = 1980;
 var EDGE_NAMES = ['top', 'bottom', 'left', 'right'];
-var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI', 'Auto', 'Adaptive'];
+var METHODS = ['Tint', 'Balanced', 'Dim', 'Dark UI', 'Auto', 'Adaptive', 'Exact'];
 var BROWSER_BUNDLES = {
   'com.apple.Safari': 1, 'com.apple.SafariTechnologyPreview': 1,
   'com.google.Chrome': 1, 'com.google.Chrome.canary': 1, 'com.google.Chrome.beta': 1,
@@ -80,7 +86,7 @@ var PRESETS = [
 ];
 var BACKGROUNDS = [['White', 1.0], ['Light', 0.85], ['Mid', 0.6], ['Dark', 0.3], ['Black', 0.0], ['Desktop', -1]];
 var COMPARE_LABELS = ['Whole screen', 'Left half only', 'Right half only'];
-var MENU = { TOGGLE: 1, ADJUST: 2, CMP_LEFT: 3, CMP_RIGHT: 4, LOGIN: 5, QUIT: 6, APP_BRIGHT: 7, APP_DARK: 8 };
+var MENU = { TOGGLE: 1, ADJUST: 2, CMP_LEFT: 3, CMP_RIGHT: 4, LOGIN: 5, QUIT: 6, APP_BRIGHT: 7, APP_DARK: 8, DISPLAY: 9 };
 
 var DEFAULTS = {
   cut: { r: 0.10, g: 0.0, b: 0.06 },    // how much of each channel to remove at the very edge
@@ -91,7 +97,8 @@ var DEFAULTS = {
   falloff: 0,                           // 0 Smooth, 1 Linear, 2 Tight, 3 Broad
   corner: 1.0,                          // corner strength multiplier (1.0 = seamless, zero doubling)
   edge: { top: 1, bottom: 1, left: 1, right: 1 },
-  method: 4,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI, 4 Auto (per-app + system appearance)
+  method: 4,                            // 0 Tint, 1 Balanced, 2 Dim, 3 Dark UI, 4 Auto (per-app + system appearance),
+                                        // 5 Adaptive (samples the edges), 6 Exact (corrected copy of the screen)
   enabled: true,
   backdropScale: 1.0
 };
@@ -164,7 +171,100 @@ function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 function p3(r, g, b, a) { return $.NSColor.colorWithDisplayP3RedGreenBlueAlpha(r, g, b, a).performSelector('CGColor'); }
 function cgArray(list) { var a = $.NSMutableArray.array; list.forEach(function (c) { a.addObject(c); }); return a; }
 function withoutAnimation(fn) { $.CATransaction.begin; $.CATransaction.setDisableActions(true); try { fn(); } finally { $.CATransaction.commit; } }
-function primaryScreen() { return $.NSScreen.screens.objectAtIndex(0); }
+// Local pairing is separate from calibration presets and remote control writes.
+var target = null, screenObserver = null;
+function readPairing() {
+  try { return JSON.parse(ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(CFG_DIR + '/target.json', 4, null))); }
+  catch (e) { return null; }
+}
+var pairing = readPairing();
+function selectTarget(list, pin) {
+  if (!pin || !pin.uuid) return null;
+  var matches = list.filter(function (d) {
+    return !!d.internal === !!pin.internal && d.vendor === pin.vendor && d.model === pin.model && d.serial === pin.serial;
+  });
+  // Serial-less boards may expose identical EDIDs. Never break a tie by screen order.
+  var d = matches[0];
+  return matches.length === 1 && d.uuid === pin.uuid && d.active && !d.mirrored ? d : null;
+}
+function displayPin(d) {
+  return { uuid: d.uuid, vendor: d.vendor, model: d.model, serial: d.serial, internal: !!d.internal };
+}
+function automaticDisplay(list) {
+  var five = list.filter(function (d) {
+    return d.nativeMode && Math.max(d.pw, d.ph) === 5120 && Math.min(d.pw, d.ph) === 2880;
+  });
+  return five.length === 1 ? selectTarget(list, displayPin(five[0])) : null;
+}
+function displayDialog(options) {
+  var alert = $.NSAlert.alloc.init;
+  alert.setMessageText('Which display has tinted edges?');
+  alert.setInformativeText('EdgeTint corrects one display at a time. Choose the affected screen, then adjust its edge color.');
+  var picker = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(0, 0, 360, 28), false);
+  options.forEach(function (d, i) {
+    picker.addItemWithTitle((i + 1) + '. ' + d.name + ' — ' + d.pw + ' × ' + d.ph + (d.internal ? ' (built-in)' : '') + (d.main ? ' (main)' : ''));
+    if (target && target.id === d.id) picker.selectItemAtIndex(i);
+  });
+  alert.setAccessoryView(picker);
+  alert.addButtonWithTitle('Use Display'); alert.addButtonWithTitle('Cancel');
+  return alert;
+}
+function chooseDisplay(automatic) {
+  var list = displayList(true), d = automatic && !pairing ? automaticDisplay(list) : null;
+  if (!d) {
+    var options = list.filter(function (item) { return !!selectTarget(list, displayPin(item)); });
+    app.activateIgnoringOtherApps(true);
+    if (!options.length) {
+      var warning = $.NSAlert.alloc.init;
+      warning.setMessageText('No unique display available');
+      warning.setInformativeText('Turn off mirroring or disconnect duplicate displays, then use Choose Display… in the EdgeTint menu.');
+      warning.runModal;
+      return false;
+    }
+    var alert = displayDialog(options);
+    if (Number(alert.runModal) !== 1000) return false;
+    d = options[Number(alert.accessoryView.indexOfSelectedItem)];
+  }
+  var pin = displayPin(d);
+  if (!selectTarget(displayList(), pin)) return false; // unplugged while the dialog was open
+  ensureDir();
+  if (!$(JSON.stringify(pin)).writeToFileAtomicallyEncodingError(CFG_DIR + '/target.json', true, 4, null)) {
+    log('Could not save display selection'); return false;
+  }
+  pairing = pin;
+  return true;
+}
+function displayList(details) {
+  var screens = $.NSScreen.screens, list = [];
+  for (var i = 0; i < screens.count; i++) {
+    var s = screens.objectAtIndex(i), id = Number(s.deviceDescription.objectForKey('NSScreenNumber').unsignedIntValue);
+    var f = s.frame, uuid = ObjC.unwrap(ObjC.castRefToObject($.CFUUIDCreateString(null, $.CGDisplayCreateUUIDFromDisplayID(id))));
+    var mode = details ? $.CGDisplayCopyDisplayMode(id) : null;
+    list.push({ name: ObjC.unwrap(s.localizedName), main: i === 0,
+      pw: mode ? Number($.CGDisplayModeGetPixelWidth(mode)) : 0, ph: mode ? Number($.CGDisplayModeGetPixelHeight(mode)) : 0,
+      nativeMode: !!(mode && ($.CGDisplayModeGetIOFlags(mode) & 0x02000000)), // kDisplayModeNativeFlag, not a scaled framebuffer
+      id: id, uuid: uuid, screen: s, vendor: Number($.CGDisplayVendorNumber(id)), model: Number($.CGDisplayModelNumber(id)),
+      serial: Number($.CGDisplaySerialNumber(id)), internal: !!$.CGDisplayIsBuiltin(id), active: !!$.CGDisplayIsActive(id),
+      mirrored: !!($.CGDisplayIsInMirrorSet(id) || $.CGDisplayIsInHWMirrorSet(id)),
+      key: [uuid, id, f.origin.x, f.origin.y, f.size.width, f.size.height, s.backingScaleFactor].join(',') });
+  }
+  return list;
+}
+function refreshTarget(force) {
+  if (remote) return;
+  var next = null;
+  try { next = selectTarget(displayList(), pairing); } catch (e) { log('display lookup: ' + e); }
+  if (!force && (next ? next.key : '') === (target ? target.key : '')) return;
+  target = next;
+  EDGE_NAMES.forEach(function (n) { edges[n].win.orderOut(null); });
+  if (bgWin) bgWin.orderOut(null);
+  lastBg = -1;
+  stopLumaHelper(); stopExactHelper();
+  if (handedOver) { handedOver = false; endHandover(); }
+  if (!target && calibrating) { panel.orderOut(null); endCalibration(); }
+  layout(); applyAll(); updateMenuState();
+  log(target ? 'display ' + target.key : 'paused: no unique unmirrored display');
+}
 // Where the calibration backgrounds go: on a controlling copy, the display the remote screen is showing.
 function panelScreen() {
   if (remote && remote.screen) {
@@ -174,7 +274,7 @@ function panelScreen() {
       if (ObjC.unwrap(sc.localizedName).indexOf(remote.screen) >= 0) return sc;
     }
   }
-  return primaryScreen();
+  return remote ? $.NSScreen.screens.firstObject : target && target.screen;
 }
 function ptPerCm(screen) {
   var mm = 0;
@@ -211,11 +311,13 @@ var edges = {};
 var bgWin = null, panel = null, ui = {};
 var calibrating = false;
 var handedOver = false, handoverWritten = 0; // the DualScreen viewer draws the correction (see header)
-var lastScreenKey = '';
+
 var lastFrontBundle = '', lastFrontName = '', lastAutoMethod = 1;
 var lumaTask = null, lumaSeen = 0, lumaMissing = false;
-var lumaState = { ok: false, permission: true, top: 0.5, bottom: 0.5, left: 0.5, right: 0.5 };
-var edgeTone = { top: 0.6, bottom: 0.6, left: 0.6, right: 0.6 };
+var lumaState = { ok: false, permission: true };
+var exactTask = null, exactStopping = null, exactStarted = 0, exactRetryAt = 0, exactFails = 0, exactStatusSeen = 0, exactWritten = '', exactWasActive = false;
+var exactState = { ok: false, permission: true, missing: false };
+var edgeTone = { top: [], bottom: [], left: [], right: [] };
 var statusItem = null, menu = null, menuItems = {};
 var clicks = $.NSMutableArray.array;
 var timer = null;
@@ -251,8 +353,12 @@ function detectAutoMethod() {
   if (cur && DARK_APP_BUNDLES[cur]) return 3;     // Known dark-first apps -> Dark UI
   return isSystemDark() ? 3 : 0;                  // Other apps -> Dark UI in Dark Mode, Smooth Tint in Light Mode
 }
+// Auto, and Adaptive or Exact while their helper can't run: the edge windows follow the front app.
+function autoFallback() {
+  return cfg.method === 4 || (cfg.method === 5 && !lumaState.ok) || (cfg.method === 6 && !exactActive());
+}
 function effectiveMethod() {
-  if (cfg.method === 4 || (cfg.method === 5 && !lumaState.ok)) {
+  if (autoFallback()) {
     lastAutoMethod = detectAutoMethod();
     return lastAutoMethod;
   }
@@ -264,19 +370,48 @@ function effectiveFalloff() {
   if (cfg.method === 5 && lumaState.ok) return 0;
   return cfg.falloff;
 }
-function lumaHelperPath() {
+function helperPath(name) {
   if (IS_APP) {
-    var p = ObjC.unwrap(BUNDLE.resourcePath) + '/edge-luma';
+    var p = ObjC.unwrap(BUNDLE.resourcePath) + '/' + name;
     if ($.NSFileManager.defaultManager.isExecutableFileAtPath(p)) return p;
   }
-  var dev = HOME + '/EdgeTint/build/edge-luma';
+  var dev = HOME + '/EdgeTint/build/' + name;
   if ($.NSFileManager.defaultManager.isExecutableFileAtPath(dev)) return dev;
   return null;
 }
-function lumaToTone(L) {
-  var u = clamp01((L - 0.22) / (0.62 - 0.22));
-  var s = u * u * (3 - 2 * u);
-  return 0.12 + s * (1.0 - 0.12);
+function lumaHelperPath() { return helperPath('edge-luma'); }
+// A tint scaled by the local gray value cancels the overlay's darkening
+// of uncut channels. A black patch contributes no added color.
+function toneAt(samples, position) {
+  var x = Math.max(0, Math.min(samples.length - 1, position * samples.length - 0.5));
+  var i = Math.floor(x), t = x - i;
+  if (!t) return samples[i];
+  return samples[i] + (samples[i + 1] - samples[i]) * t * t * (3 - 2 * t);
+}
+
+function updateZones(o) {
+  var dirty = {}, next = {};
+  for (var i = 0; i < EDGE_NAMES.length; i++) {
+    var name = EDGE_NAMES[i], values = o[name], prev = edgeTone[name];
+    if (!Array.isArray(values) || values.length !== (i < 2 ? 16 : 9)) return null;
+    next[name] = [];
+    for (var j = 0; j < values.length; j++) {
+      var v = values[j];
+      if (typeof v !== 'number' || !(v >= 0 && v <= 1)) return null;
+      if (prev.length && Math.abs(v - prev[j]) < 0.03) v = prev[j];
+      next[name].push(v);
+      if (v === prev[j]) continue;
+      dirty[name] = true;
+      // The horizontal strips also draw the ends of each side.
+      if (i >= 2) {
+        var end = screenGeom.w / screenGeom.H * values.length + 0.5;
+        if (j < end) dirty.top = true;
+        if (values.length - 1 - j < end) dirty.bottom = true;
+      }
+    }
+  }
+  edgeTone = next;
+  return dirty;
 }
 function stopLumaHelper() {
   if (lumaTask) {
@@ -285,7 +420,7 @@ function stopLumaHelper() {
   }
 }
 function syncLumaHelper() {
-  var wanted = !remote && cfg.enabled && !handedOver && cfg.method === 5;
+  var wanted = !!target && !remote && cfg.enabled && !handedOver && cfg.method === 5;
   if (!wanted) { stopLumaHelper(); return; }
   if (lumaTask && lumaTask.isRunning) return;
   var bin = lumaHelperPath();
@@ -295,7 +430,7 @@ function syncLumaHelper() {
     ensureDir();
     var t = $.NSTask.alloc.init;
     t.setLaunchPath(bin);
-    t.setArguments($(['--interval', '150', '--out', LUMA_PATH]));
+    t.setArguments($(['--display', String(target.id), '--uuid', target.uuid, '--interval', '150', '--out', LUMA_PATH]));
     t.setStandardOutput($.NSFileHandle.fileHandleWithNullDevice);
     t.setStandardError($.NSFileHandle.fileHandleWithNullDevice);
     t.launch;
@@ -304,7 +439,7 @@ function syncLumaHelper() {
 }
 function pollLuma() {
   syncLumaHelper();
-  if (cfg.method !== 5 || !cfg.enabled || remote || handedOver) return;
+  if (!target || cfg.method !== 5 || !cfg.enabled || remote || handedOver) return;
   var a = $.NSFileManager.defaultManager.attributesOfItemAtPathError(LUMA_PATH, null);
   if (a.isNil()) return;
   var d = a.objectForKey('NSFileModificationDate');
@@ -316,16 +451,12 @@ function pollLuma() {
     if (txt.isNil()) return;
     var o = JSON.parse(ObjC.unwrap(txt));
     if (o.ok) {
+      var dirty = updateZones(o);
+      if (!dirty) return;
       var wasOk = lumaState.ok;
       lumaState.ok = true; lumaState.permission = true;
-      var changed = !wasOk;
-      EDGE_NAMES.forEach(function (n) {
-        var lv = clamp01(Number(o[n]));
-        lumaState[n] = lv;
-        var nt = lumaToTone(lv);
-        if (Math.abs(nt - edgeTone[n]) >= 0.03) { edgeTone[n] = nt; changed = true; }
-      });
-      if (changed) { crossfadeEdges(); updateMenuState(); }
+      if (!wasOk || Object.keys(dirty).length) crossfadeEdges(wasOk ? dirty : null);
+      if (!wasOk) updateMenuState();
     } else if (o.permission === false) {
       var changedPerm = lumaState.permission !== false || lumaState.ok;
       lumaState.ok = false; lumaState.permission = false;
@@ -333,19 +464,107 @@ function pollLuma() {
     }
   } catch (e) {}
 }
-function crossfadeEdges() {
+function crossfadeEdges(dirty) {
   $.CATransaction.begin;
   $.CATransaction.setAnimationDuration(0.12);
   try {
     EDGE_NAMES.forEach(function (n) {
       var e = edges[n];
-      if (edgeActive(n) && e.win.isVisible) configureEdge(e);
+      if ((!dirty || dirty[n]) && edgeActive(n) && e.win.isVisible) configureEdge(e);
     });
   } finally { $.CATransaction.commit; }
 }
+// ---------- Exact (see header) ----------
+// The helper runs while Exact is on (and while the panel is open, so its A/B checkbox switches at once). Its window
+// stands in for the edge windows from the moment it starts, unless an earlier run failed: then from its first frame.
+function exactWanted() { return !!target && !remote && cfg.method === 6 && !handedOver && (cfg.enabled || calibrating); }
+function exactActive() {
+  if (cfg.method !== 6 || !exactTask || !exactTask.isRunning) return false;
+  return exactState.ok || (exactFails === 0 && Date.now() - exactStarted < 3000);
+}
+function r5(v) { return Math.round(v * 100000) / 100000; }
+function writeExactState(force) {
+  if (!force && !exactTask) return;
+  var g = screenGeom;
+  var o = { on: !!cfg.enabled, screen: [Number(g.W), Number(g.H)], widthPt: Number(g.w), corner: cfg.corner,
+            compare: compare, band: [Number(g.tx) - Number(g.X), Number(g.tw)], edges: {} };
+  EDGE_NAMES.forEach(function (n) { o.edges[n] = profile(cfg.edge[n]).map(function (p) { return [r5(p.r), r5(p.g), r5(p.b)]; }); });
+  var s = JSON.stringify(o);
+  if (s === exactWritten && !force) return;
+  exactWritten = s;
+  try { ensureDir(); $(s).writeToFileAtomicallyEncodingError(EXACT_PATH, true, 4, null); } catch (e) { log('exact.json: ' + e); }
+}
+function readExactStatus() {
+  try {
+    var txt = $.NSString.stringWithContentsOfFileEncodingError(EXACT_STATUS_PATH, 4, null);
+    return txt.isNil() ? null : JSON.parse(ObjC.unwrap(txt));
+  } catch (e) { return null; }
+}
+function stopExactHelper() {
+  if (exactTask) {
+    try { if (exactTask.isRunning) { exactTask.terminate; exactStopping = exactTask; } } catch (e) {}
+    exactTask = null;
+  }
+  exactState.ok = false;
+}
+function startExactHelper() {
+  var bin = helperPath('edge-exact');
+  exactState.missing = !bin;
+  if (!bin) return;
+  try {
+    writeExactState(true); // what to draw is on disk before the helper looks
+    var t = $.NSTask.alloc.init;
+    t.setLaunchPath(bin);
+    t.setArguments($(['--display', String(target.id), '--uuid', target.uuid, '--state', EXACT_PATH, '--status', EXACT_STATUS_PATH]));
+    t.setStandardOutput($.NSFileHandle.fileHandleWithNullDevice);
+    t.setStandardError($.NSFileHandle.fileHandleWithNullDevice);
+    t.launch;
+    exactTask = t; exactStarted = Date.now(); exactState.ok = false;
+  } catch (e) { log('edge-exact: ' + e); exactTask = null; exactRetryAt = Date.now() + 60000; }
+}
+// Starts, restarts and stops the helper, and keeps exact.json current. Exit 0 is a clean stop (the screen layout
+// changed): start again now. Exit 2 is no Screen Recording permission: look again every 10 s. An error after a good
+// run (macOS cut the capture off) restarts it at once too; any other error is a failure: try again after 5 s, then
+// less and less often. A new helper never starts while the last one is still ending its capture.
+function exactSync() {
+  if (!exactWanted()) { if (exactTask) stopExactHelper(); exactRetryAt = 0; return; } // turned back on: try at once
+  var now = Date.now();
+  if (exactTask && !exactTask.isRunning) {
+    var code = Number(exactTask.terminationStatus), st = readExactStatus();
+    var ranWell = exactState.ok && now - exactStarted > 10000;
+    exactTask = null; exactState.ok = false;
+    if (code === 2) { exactState.permission = false; exactFails++; exactRetryAt = now + 10000; }
+    else if (code !== 0) {
+      if (ranWell) exactFails = 0;
+      else { exactFails++; exactRetryAt = now + Math.min(60000, 5000 * exactFails); }
+      log('edge-exact stopped (' + code + ')' + (st && st.error ? ': ' + st.error : ''));
+    }
+    updateMenuState();
+  }
+  if (exactStopping && !exactStopping.isRunning) exactStopping = null;
+  if (!exactTask && !exactStopping && now >= exactRetryAt) startExactHelper();
+  if (!exactTask) return;
+  var a = $.NSFileManager.defaultManager.attributesOfItemAtPathError(EXACT_STATUS_PATH, null);
+  var d = a.isNil() ? null : a.objectForKey('NSFileModificationDate');
+  var stamp = (!d || d.isNil()) ? 0 : Number(d.timeIntervalSince1970);
+  if (stamp && stamp !== exactStatusSeen) {
+    exactStatusSeen = stamp;
+    var o = readExactStatus();
+    if (o && o.ok && Number(o.pid) === Number(exactTask.processIdentifier) && !exactState.ok) {
+      exactState.ok = true; exactState.permission = true; exactFails = 0;
+      updateMenuState();
+    }
+  }
+  writeExactState(false);
+}
+function exactTick() {
+  exactSync();
+  if (exactActive() !== exactWasActive) { applyAll(); updateMenuState(); }
+}
+
 function autoMethodTick() {
   pollLuma();
-  if ((cfg.method !== 4 && !(cfg.method === 5 && !lumaState.ok)) || remote) return;
+  if (!autoFallback() || remote) return;
   var prevBid = lastFrontBundle;
   var next = detectAutoMethod();
   var appChanged = lastFrontBundle !== prevBid;
@@ -377,16 +596,18 @@ function makeEdge(name) {
 }
 
 function edgeActive(n) {
-  if (remote) return false; // a controlling copy corrects nothing here
+  if (!target || remote) return false; // a controlling copy corrects nothing here
   if (!cfg.enabled) return false;
   if (handedOver) return false;
+  if (exactActive()) return false; // the Exact helper's window draws the whole correction
   if (compare === 1 && n === 'right') return false;
   if (compare === 2 && n === 'left') return false;
   return true;
 }
 
 function layout() {
-  var scr = primaryScreen();
+  if (!target) return;
+  var scr = target.screen;
   var f = scr.frame, X = f.origin.x, Y = f.origin.y, W = f.size.width, H = f.size.height;
   var w = Math.max(2, Math.min(Math.floor(Math.min(W, H) / 2), Math.round(cfg.widthCm * ptPerCm(scr))));
   var half = Math.round(W / 2), tx = X, tw = W;           // top/bottom strips stop at the middle in compare mode
@@ -406,7 +627,6 @@ function layout() {
     e.ev.layoutSubtreeIfNeeded; e.ev.displayIfNeeded;
   });
   if (bgWin) bgWin.setFrameDisplay(remote ? panelScreen().frame : f, true);
-  lastScreenKey = [X, Y, W, H].join(',');
 }
 
 function ensureStructure(e) {
@@ -485,11 +705,12 @@ function u8ToBase64(u8) {
   return parts.join('');
 }
 
-function renderEdgeImage(name) {
+function edgePixels(name) {
   var g = screenGeom;
   var isHoriz = name === 'top' || name === 'bottom';
   var bw = isHoriz ? 256 : 48;
-  var bh = isHoriz ? 16 : 1;
+  var adaptiveOn = cfg.method === 5 && lumaState.ok;
+  var bh = isHoriz ? 16 : (adaptiveOn ? 64 : 1);
   var ptr = new Uint8Array(bw * bh * 4);
 
   var st = alphaCapScale();
@@ -501,7 +722,6 @@ function renderEdgeImage(name) {
   //   2 Dim (0.30): darkens edge brightness while countering pink
   //   3 Dark UI (0.12): subtle shadow tint that barely lifts dark backgrounds
   var em = effectiveMethod();
-  var adaptiveOn = cfg.method === 5 && lumaState.ok;
   var baseTone = em === 1 ? 0.60 : em === 2 ? 0.30 : em === 3 ? 0.12 : 1.0;
   var crCut = cfg.cut.r, cgCut = cfg.cut.g, cbCut = cfg.cut.b;
   var eTop = cfg.edge.top, eBot = cfg.edge.bottom, eLeft = cfg.edge.left, eRight = cfg.edge.right;
@@ -524,30 +744,44 @@ function renderEdgeImage(name) {
 
   if (!isHoriz) {
     var edgeS = name === 'left' ? eLeft : eRight;
-    var sideTone = adaptiveOn ? edgeTone[name] : baseTone;
+    var strengths = [];
     for (var col = 0; col < bw; col++) {
-      var t = bw > 1 ? col / (bw - 1) : 0;
+      var t = col / (bw - 1);
       var d = name === 'left' ? t : (1 - t);
-      writePixel(col * 4, edgeS * falloffValue(d, expEnd, fo) * st.k, sideTone);
+      strengths.push(edgeS * falloffValue(d, expEnd, fo) * st.k);
+    }
+    for (var row = 0; row < bh; row++) {
+      var sideTone = adaptiveOn ? toneAt(edgeTone[name], (g.w + row / (bh - 1) * (g.H - 2 * g.w)) / g.H) : baseTone;
+      for (var col = 0; col < bw; col++) {
+        writePixel((row * bw + col) * 4, strengths[col], sideTone);
+      }
     }
   } else {
     var edgeV = name === 'top' ? eTop : eBot;
-    var toneV = adaptiveOn ? edgeTone[name] : baseTone;
     var xOff = g.tx - g.X;
     var leftOn = compare !== 2, rightOn = compare !== 1;
+    var tones = [];
+    for (var col = 0; col < bw; col++) {
+      var x = xOff + col / (bw - 1) * g.tw;
+      tones.push(adaptiveOn ? toneAt(edgeTone[name], x / g.W) : baseTone);
+    }
     for (var row = 0; row < bh; row++) {
       var ty = bh > 1 ? row / (bh - 1) : 0;
       var dV = name === 'top' ? ty : (1 - ty);
       var uV = 1 - dV;
+      var y = (ty * g.w + (name === 'top' ? 0 : g.H - g.w)) / g.H;
+      var leftTone = adaptiveOn ? toneAt(edgeTone.left, y) : baseTone;
+      var rightTone = adaptiveOn ? toneAt(edgeTone.right, y) : baseTone;
+      var straight = edgeV * falloffValue(dV, expEnd, fo) * st.k;
       var rowOff = row * bw * 4;
       for (var col = 0; col < bw; col++) {
         var px = xOff + (bw > 1 ? (col / (bw - 1)) * g.tw : 0);
-        var uH = 0, edgeH = 0, toneH = toneV;
-        if (leftOn && px < g.w) { uH = 1 - px / g.w; edgeH = eLeft; toneH = adaptiveOn ? edgeTone.left : baseTone; }
-        else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; toneH = adaptiveOn ? edgeTone.right : baseTone; }
+        var toneV = tones[col], uH = 0, edgeH = 0, toneH = toneV;
+        if (leftOn && px < g.w) { uH = 1 - px / g.w; edgeH = eLeft; toneH = leftTone; }
+        else if (rightOn && g.W - px < g.w) { uH = 1 - (g.W - px) / g.w; edgeH = eRight; toneH = rightTone; }
         var s, pxTone = toneV;
         if (uH <= 0) {
-          s = edgeV * falloffValue(dV, expEnd, fo) * st.k;
+          s = straight;
         } else {
           // Seamless quarter-circle corner blend: matches straight edges identically at seams, zero doubling at corner=1.
           var r = Math.min(1, Math.sqrt(uV * uV + uH * uH));
@@ -561,7 +795,12 @@ function renderEdgeImage(name) {
     }
   }
 
-  var data = $.NSData.alloc.initWithBase64EncodedStringOptions(u8ToBase64(ptr), 0);
+  return { width: bw, height: bh, pixels: ptr };
+}
+
+function renderEdgeImage(name) {
+  var image = edgePixels(name), bw = image.width, bh = image.height;
+  var data = $.NSData.alloc.initWithBase64EncodedStringOptions(u8ToBase64(image.pixels), 0);
   var prov = $.CGDataProviderCreateWithCFData(data);
   var cg = $.CGImageCreate(bw, bh, 8, 32, bw * 4, P3_CS, 1, prov, null, true, 0);
   return $.NSImage.alloc.initWithCGImageSize(cg, $.NSMakeSize(bw, bh));
@@ -577,6 +816,8 @@ function configureEdge(e) {
 }
 
 function applyAll() {
+  exactSync();
+  exactWasActive = exactActive();
   withoutAnimation(function () {
     EDGE_NAMES.forEach(function (n) {
       var e = edges[n];
@@ -729,8 +970,8 @@ function pollControl() {
     }
   }
   maybeSave();
-  // Follow a dragged slider at 30 Hz; Adaptive mode at 15 Hz for snappy transitions; 5 Hz otherwise.
-  var hz = calibrating ? 30 : (now < fastUntil ? 20 : (cfg.method === 5 && cfg.enabled ? 15 : 5));
+  // Follow a dragged slider at 30 Hz; Adaptive at 10 Hz; 5 Hz otherwise.
+  var hz = calibrating ? 30 : (now < fastUntil ? 20 : (cfg.method === 5 && cfg.enabled ? 10 : 5));
   if (hz !== tickHz) setRate(hz);
 }
 
@@ -772,13 +1013,18 @@ function addMenuItem(title, tag) {
   return it;
 }
 function titleText() {
+  if (!remote && !target) return 'Paused — choose or reconnect a display';
   if (!remote) {
     var mLabel;
     if (cfg.method === 5) {
-      mLabel = lumaState.ok ? 'Adaptive (per-edge)'
+      mLabel = lumaState.ok ? 'Adaptive'
         : !lumaState.permission ? 'Adaptive — allow Screen Recording'
         : lumaMissing ? 'Adaptive → Auto'
         : 'Adaptive…';
+    } else if (cfg.method === 6) {
+      mLabel = !exactState.permission ? 'Exact — allow Screen Recording'
+        : !cfg.enabled || exactActive() ? 'Exact'
+        : 'Exact → Auto';
     } else if (cfg.method === 4) {
       mLabel = 'Auto → ' + METHODS[effectiveMethod()];
     } else {
@@ -795,6 +1041,7 @@ function buildStatusItem() {
   menuItems.title = addMenuItem(titleText(), 0);
   menu.addItem($.NSMenuItem.separatorItem);
   menuItems.toggle = addMenuItem('Correction On', MENU.TOGGLE);
+  if (!remote) menuItems.display = addMenuItem('Choose Display…', MENU.DISPLAY);
   menuItems.adjust = addMenuItem('Adjust Edge Color…', MENU.ADJUST);
   menuItems.appSep = $.NSMenuItem.separatorItem; menu.addItem(menuItems.appSep);
   menuItems.appBright = addMenuItem('Use Bright (Tint) for this app', MENU.APP_BRIGHT);
@@ -811,6 +1058,11 @@ function buildStatusItem() {
 function updateMenuState() {
   if (!statusItem) return;
   menuItems.title.setTitle(titleText());
+  if (!remote) {
+    menuItems.display.setTitle('Choose Display…' + (target ? '   ' + target.name : ''));
+    menuItems.adjust.setEnabled(!!target);
+    menuItems.toggle.setEnabled(!!target);
+  }
   menuItems.toggle.setState(cfg.enabled ? 1 : 0);
   var showAppPin = !remote && cfg.method === 4 && !!lastFrontBundle;
   menuItems.appSep.setHidden(!showAppPin);
@@ -850,6 +1102,14 @@ function handleMenu(tag) {
     if (theirs) cfg = theirs;
   }
   if (tag === MENU.TOGGLE) setEnabled(!cfg.enabled);
+  else if (tag === MENU.DISPLAY && !remote) {
+    if (chooseDisplay(false)) {
+      if (calibrating) { panel.orderOut(null); endCalibration(); }
+      cfg.enabled = false;
+      refreshTarget(true);
+      openPanel();
+    }
+  }
   else if (tag === MENU.ADJUST) openPanel();
   else if (tag === MENU.APP_BRIGHT || tag === MENU.APP_DARK) {
     if (lastFrontBundle) {
@@ -866,6 +1126,7 @@ function handleMenu(tag) {
   else if (tag === MENU.LOGIN) { setLoginEnabled(!loginEnabled()); updateMenuState(); }
   else if (tag === MENU.QUIT) {
     stopLumaHelper();
+    stopExactHelper();
     saveCfg(cfg);
     if (handedOver) endHandover();
     if (remote && (exaggerate || compare !== 0)) { exaggerate = false; compare = 0; remotePushSync(); } // hand the screen back whole
@@ -906,10 +1167,14 @@ function buildPanel() {
 
   var PW = 550, PH = 770;
   panel = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0, 0, PW, PH), 1 | 2 | 4, 2, false);
-  panel.setTitle('EdgeTint: edge color correction');
+  panel.setTitle('EdgeTint — Digital Edge De-Mura');
   panel.setLevel(LEVEL_PANEL); panel.setReleasedWhenClosed(false);
   panel.setCollectionBehavior(1 | 256);
-  var cv = panel.contentView;
+  var scroller = $.NSScrollView.alloc.initWithFrame(panel.contentView.bounds);
+  scroller.setHasVerticalScroller(true); scroller.setAutohidesScrollers(true);
+  scroller.setDrawsBackground(false);
+  var cv = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, PW, PH));
+  scroller.setDocumentView(cv); panel.setContentView(scroller);
   var y = PH - 16;
 
   function addLabel(str, x, yy, w, h, opts) {
@@ -935,7 +1200,9 @@ function buildPanel() {
     addLabel(title, 20, y + 4, 125, 18, { bold: true });
     var sc = $.NSSegmentedControl.alloc.initWithFrame($.NSMakeRect(150, y, 380, 26));
     sc.setSegmentCount(labels.length); sc.setTrackingMode(0);
-    labels.forEach(function (lb, i) { sc.setLabelForSegment(lb, i); sc.setWidthForSegment(Math.floor(372 / labels.length), i); });
+    labels.forEach(function (lb, i) { sc.setLabelForSegment(lb, i); });
+    if (labels.length > 6) sc.setSegmentDistribution(3); // fill proportionally: equal widths would cut the longer labels
+    else labels.forEach(function (lb, i) { sc.setWidthForSegment(Math.floor(372 / labels.length), i); });
     cv.addSubview(sc); ui[key] = sc;
   }
   function checkbox(key, title, x, yy) {
@@ -978,12 +1245,9 @@ function buildPanel() {
   checkbox('exag', 'Exaggerate ×4 (sanity check)', 270, y);
 
   y -= 44;
-  addLabel('Auto switches per app (zero permissions). Adaptive samples each screen edge (needs Screen Recording) to blend Smooth Tint on bright pages and Dark UI on dark areas per edge.', 20, y, PW - 40, 42, { wrap: true, small: true });
+  addLabel('Auto switches by app. Adaptive follows local brightness along each edge. Exact corrects individual edge pixels and leaves the center live. Adaptive and Exact need Screen Recording permission.', 20, y, PW - 40, 42, { wrap: true, small: true });
 
-  if (remote) {
-    var vf = scr.visibleFrame;
-    panel.setFrameOrigin($.NSMakePoint(vf.origin.x + (vf.size.width - PW) / 2, vf.origin.y + (vf.size.height - PH) / 2));
-  } else panel.center;
+
 }
 
 function matchingPreset(cut) {
@@ -1012,9 +1276,16 @@ function syncPanelFromState() {
 }
 
 function openPanel() {
+  if (!remote && !target) { setRate(5); return; }
   if (remote) { var theirs = remoteFetch(); if (theirs) cfg = theirs; updateMenuState(); } // start from what the other Mac has now
   if (!panel) buildPanel();
-  if (remote) bgWin.setFrameDisplay(panelScreen().frame, true);
+  var visible = panelScreen().visibleFrame, doc = panel.contentView.documentView;
+  panel.setContentSize($.NSMakeSize(doc.frame.size.width + 16, Math.min(doc.frame.size.height, visible.size.height - 48)));
+  doc.scrollPoint($.NSMakePoint(0, doc.frame.size.height));
+  var size = panel.frame.size;
+  panel.setFrameOrigin($.NSMakePoint(visible.origin.x + Math.max(0, (visible.size.width - size.width) / 2),
+    visible.origin.y + Math.max(0, (visible.size.height - size.height) / 2)));
+  bgWin.setFrameDisplay(panelScreen().frame, true);
   syncPanelFromState();
   lastBg = -1; lastUIState = '';
   calibrating = true;
@@ -1097,10 +1368,10 @@ function fileAge(path) { // seconds since the file was last written; Infinity wh
   return d.isNil() ? Infinity : -Number(d.timeIntervalSinceNow);
 }
 function handoverWanted() {
-  return !remote && cfg.enabled && !calibrating && !exaggerate && compare === 0 && fileAge(HANDOVER_REQUEST) < 2.5;
+  return !!target && $.NSScreen.screens.count === 1 && !remote && cfg.enabled && !calibrating && !exaggerate && compare === 0 && fileAge(HANDOVER_REQUEST) < 2.5;
 }
 function writeHandover() {
-  var scr = primaryScreen(), f = scr.frame;
+  var scr = target.screen, f = scr.frame;
   var o = { screen: [Number(f.size.width), Number(f.size.height)],
             widthPt: Math.max(2, Math.round(cfg.widthCm * ptPerCm(scr))),
             corner: cfg.corner, method: effectiveMethod(), maxAlpha: cfg.maxAlpha, edges: {} };
@@ -1123,9 +1394,8 @@ function handoverTick() {
 // ---------- main loop ----------
 var lastHousekeeping = 0, errCount = 0;
 function housekeeping() {
-  var f = primaryScreen().frame;
-  var sk = [f.origin.x, f.origin.y, f.size.width, f.size.height].join(',');
-  if (sk !== lastScreenKey) { layout(); applyAll(); return; }
+  refreshTarget(false);
+  if (!target) return;
   if (EDGE_NAMES.some(function (n) { return needsRepair(edges[n]); })) applyAll();
 }
 function tick() {
@@ -1133,7 +1403,7 @@ function tick() {
     processClicks();
     if (calibrating) pollPanel();
     autoMethodTick();
-    if (remote) remoteTick(); else { pollControl(); handoverTick(); }
+    if (remote) remoteTick(); else { pollControl(); handoverTick(); exactTick(); }
     var now = Date.now();
     if (now - lastHousekeeping > 1000) { lastHousekeeping = now; housekeeping(); }
   } catch (e) {
@@ -1199,6 +1469,10 @@ function run(argv) {
     if (!remotePushSync()) return 'could not write to ' + remoteName();
     return 'sent to ' + remoteName() + ': ' + JSON.stringify(cfg) + (exaggerate ? ' exaggerate' : '') + (compare ? ' compare=' + compare : '');
   }
+  if (mode === 'displays') return JSON.stringify(displayList(true).map(function (d) {
+    return { name: ObjC.unwrap(d.screen.localizedName), uuid: d.uuid, vendor: d.vendor, model: d.model, serial: d.serial,
+      key: d.key, native5K: !!automaticDisplay([d]), selected: d.id === (selectTarget(displayList(), pairing) || {}).id };
+  }));
   if (anotherCopyRunning()) { app.terminate(null); return; }
   if (remote) { var first = remoteFetch(); if (first) cfg = first; }
   else controlSeen = controlStamp(); // a control file from before this start is old news: the settings it carried are saved already
@@ -1207,7 +1481,12 @@ function run(argv) {
   cfg.enabled = false; // starts with no colour on screen; the menu's toggle turns the correction on
   app.setActivationPolicy(1);
   EDGE_NAMES.forEach(makeEdge);
-  layout();
+  if (!remote) {
+    if (mode !== 'selftest' && !selectTarget(displayList(), pairing)) chooseDisplay(true);
+    refreshTarget(true);
+    screenObserver = $.NSNotificationCenter.defaultCenter.addObserverForNameObjectQueueUsingBlock(
+      $.NSApplicationDidChangeScreenParametersNotification, null, $.NSOperationQueue.mainQueue, function () { refreshTarget(false); });
+  }
   EDGE_NAMES.forEach(function (n) { if (edgeActive(n)) edges[n].win.orderFrontRegardless; });
   $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.3));
   applyAll();
